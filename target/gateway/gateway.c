@@ -65,6 +65,8 @@ typedef struct subscriber {
     vsgw_sample      q[QUEUE_LEN];
     vsgw_hist        total;        /* cumulative, from REPORT */
     vsgw_hist        window;       /* last REPORT window */
+    vsgw_hist        since_tx;     /* REPORT windows merged since last telemetry */
+    uint32_t         reports;      /* REPORT messages received */
     uint32_t         work_us;
 } subscriber;
 
@@ -345,6 +347,7 @@ static void *control_thread(void *arg)
             for (int i = 0; i < MAX_SUBS; ++i) {
                 vsgw_hist_reset(&g_subs[i].total);
                 vsgw_hist_reset(&g_subs[i].window);
+                vsgw_hist_reset(&g_subs[i].since_tx);
                 g_subs[i].dropped = 0;
             }
             g_rx_datagrams = g_rx_frames = g_rx_bad = g_rx_unknown = 0;
@@ -384,6 +387,11 @@ static int format_stats(char *out, size_t cap)
     return n < (int)cap ? n : (int)cap - 1;
 }
 
+/* The w_* fields and buckets cover every REPORT window received since the
+ * previous telemetry packet (since_tx), which is then cleared. Subscriber
+ * reports and telemetry both run every 250 ms but are not synchronised, so
+ * sending only the latest window would count some windows twice and skip
+ * others. w_reports lets the host see how many windows were merged. */
 static int format_telemetry(char *out, size_t cap)
 {
     int n = 0;
@@ -401,17 +409,19 @@ static int format_telemetry(char *out, size_t cap)
         n += snprintf(out + n, cap - (size_t)n,
                       "%s{\"name\":\"%s\",\"cls\":\"%s\",\"prio\":%d,\"deadline_us\":%u,"
                       "\"count\":%llu,\"missed\":%llu,\"dropped\":%llu,\"max_us\":%u,"
-                      "\"w_count\":%llu,\"w_missed\":%llu,\"w_p50\":%u,\"w_p99\":%u,\"w_max\":%u,\"buckets\":[",
+                      "\"w_reports\":%u,\"w_count\":%llu,\"w_missed\":%llu,\"w_p50\":%u,\"w_p99\":%u,"
+                      "\"w_max\":%u,\"buckets\":[",
                       first ? "" : ",", s->name, g_cat->classes[s->cls].name, class_priority(s->cls),
                       g_cat->classes[s->cls].deadline_us,
                       (unsigned long long)s->total.count, (unsigned long long)s->total.missed,
-                      (unsigned long long)s->dropped, s->total.max_us,
-                      (unsigned long long)s->window.count, (unsigned long long)s->window.missed,
-                      vsgw_hist_percentile(&s->window, 50), vsgw_hist_percentile(&s->window, 99),
-                      s->window.max_us);
+                      (unsigned long long)s->dropped, s->total.max_us, s->reports,
+                      (unsigned long long)s->since_tx.count, (unsigned long long)s->since_tx.missed,
+                      vsgw_hist_percentile(&s->since_tx, 50), vsgw_hist_percentile(&s->since_tx, 99),
+                      s->since_tx.max_us);
         for (int b = 0; b < VSGW_HIST_BUCKETS && (size_t)n < cap; ++b)
-            n += snprintf(out + n, cap - (size_t)n, "%s%u", b ? "," : "", s->window.bucket[b]);
+            n += snprintf(out + n, cap - (size_t)n, "%s%u", b ? "," : "", s->since_tx.bucket[b]);
         n += snprintf(out + n, cap - (size_t)n, "]}");
+        vsgw_hist_reset(&s->since_tx);
         first = 0;
     }
     pthread_mutex_unlock(&g_lock);
@@ -532,7 +542,9 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         if (s == NULL) { pthread_mutex_unlock(&g_lock); return EBADF; }
         s->window  = m->in.window;
         s->work_us = m->in.work_us;
+        s->reports++;
         vsgw_hist_merge(&s->total, &m->in.window);
+        vsgw_hist_merge(&s->since_tx, &m->in.window);
         fill_policy(&m->out, s);
         pthread_mutex_unlock(&g_lock);
         nbytes = sizeof(vsgw_policy);

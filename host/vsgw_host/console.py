@@ -2,6 +2,7 @@
 and serves a live dashboard on http://127.0.0.1:8080/.
 
     python -m vsgw_host.console --target 192.168.7.2
+    python -m vsgw_host.console --target 192.168.7.2 --replay drive.log --loop
 
 Standard library only.
 """
@@ -15,11 +16,18 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import candump
+from .compare import Comparison
 from .sim import Simulator, SimState
 from .wire import PORT_CTRL, PORT_STATS, Catalogue
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+RESULTS = ROOT / "results"
+
+# Commands the dashboard may forward to the gateway control port. Anything
+# else is rejected here so the browser cannot send arbitrary text.
+ALLOWED_TARGET_CMDS = {"mode", "load", "kill", "reset"}
 
 
 class Hub:
@@ -39,7 +47,18 @@ class Hub:
             self.cond.notify_all()
 
 
-def telemetry_loop(hub: Hub, sim_state: SimState, bind: str) -> None:
+def annotate(obj: dict, sim_state: SimState, source_desc: str) -> dict:
+    obj["host"] = {
+        "speedup": sim_state.speedup,
+        "comfort_flood": sim_state.comfort_flood,
+        "frames_sent": sim_state.frames_sent,
+        "input": source_desc,
+    }
+    obj.setdefault("source", "target")
+    return obj
+
+
+def telemetry_loop(hub: Hub, cmp: Comparison, sim_state: SimState, bind: str, source_desc: str) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((bind, PORT_STATS))
     while True:
@@ -48,15 +67,17 @@ def telemetry_loop(hub: Hub, sim_state: SimState, bind: str) -> None:
             obj = json.loads(data.decode("utf-8"))
         except ValueError:
             continue
-        obj["host"] = {
-            "speedup": sim_state.speedup,
-            "comfort_flood": sim_state.comfort_flood,
-            "frames_sent": sim_state.frames_sent,
-        }
+        annotate(obj, sim_state, source_desc)
+        cmp.feed(obj)
         hub.publish(obj)
 
 
-def make_handler(hub: Hub, sim_state: SimState, target: str):
+def valid_target_cmd(text: str) -> bool:
+    parts = text.split()
+    return bool(parts) and parts[0] in ALLOWED_TARGET_CMDS and len(text) <= 120
+
+
+def make_handler(hub: Hub, cmp: Comparison, sim_state: SimState, target: str, meta: dict):
     ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     class Handler(BaseHTTPRequestHandler):
@@ -71,9 +92,14 @@ def make_handler(hub: Hub, sim_state: SimState, target: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def _json(self, obj, code: int = 200) -> None:
+            self._send(code, json.dumps(obj).encode(), "application/json")
+
         def do_GET(self):
             if self.path in ("/", "/index.html"):
                 self._send(200, (HERE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
+            elif self.path == "/compare":
+                self._json(cmp.snapshot())
             elif self.path == "/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -88,7 +114,7 @@ def make_handler(hub: Hub, sim_state: SimState, target: str):
                         payload = json.dumps(obj if obj else {"waiting": True})
                         self.wfile.write(f"data: {payload}\n\n".encode())
                         self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
             else:
                 self._send(404, b"not found", "text/plain")
@@ -109,9 +135,17 @@ def make_handler(hub: Hub, sim_state: SimState, target: str):
             elif kind == "speedup":
                 sim_state.speedup = max(0.1, min(50.0, float(req.get("value", 1))))
             elif kind == "target":
-                # forwarded verbatim to the gateway control port
-                text = str(req.get("text", ""))[:120]
+                text = str(req.get("text", "")).strip()
+                if not valid_target_cmd(text):
+                    self._send(400, b"command not allowed", "text/plain")
+                    return
                 ctrl.sendto(text.encode(), (target, PORT_CTRL))
+            elif kind == "compare_reset":
+                cmp.reset()
+            elif kind == "export":
+                jpath, cpath = cmp.export(RESULTS, meta)
+                self._json({"json": str(jpath.relative_to(ROOT)), "csv": str(cpath.relative_to(ROOT))})
+                return
             else:
                 self._send(400, b"unknown kind", "text/plain")
                 return
@@ -125,16 +159,27 @@ def main() -> None:
     ap.add_argument("--target", required=True, help="IP address of the QNX target")
     ap.add_argument("--spec", default=str(ROOT / "spec" / "vehicle.json"))
     ap.add_argument("--speedup", type=float, default=1.0, help="frame-rate multiplier")
+    ap.add_argument("--replay", metavar="LOG", help="replay a candump -l log instead of the drive simulator")
+    ap.add_argument("--loop", action="store_true", help="with --replay: repeat the log forever")
     ap.add_argument("--http", type=int, default=8080)
     ap.add_argument("--bind", default="0.0.0.0", help="address for incoming telemetry")
     args = ap.parse_args()
 
-    cat = Catalogue.load(args.spec)
     state = SimState(speedup=args.speedup)
-    hub = Hub()
-    Simulator(cat, args.target, state).start()
-    threading.Thread(target=telemetry_loop, args=(hub, state, args.bind), daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub, state, args.target))
+    if args.replay:
+        st = candump.ParseStats()
+        frames = candump.load(args.replay, st)
+        print(f"replaying {args.replay}: {st.frames} frames ({st.skipped} skipped)")
+        candump.Replayer(frames, args.target, state, loop=args.loop).start()
+        source_desc = f"replay {Path(args.replay).name}"
+    else:
+        Simulator(Catalogue.load(args.spec), args.target, state).start()
+        source_desc = "drive simulator"
+
+    hub, cmp = Hub(), Comparison()
+    meta = {"target": args.target, "input": source_desc, "spec": Path(args.spec).name}
+    threading.Thread(target=telemetry_loop, args=(hub, cmp, state, args.bind, source_desc), daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub, cmp, state, args.target, meta))
     print(f"streaming to {args.target}; dashboard on http://127.0.0.1:{args.http}/")
     srv.serve_forever()
 

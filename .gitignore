@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 *.obj
 *.exe
+results/MOCK-*

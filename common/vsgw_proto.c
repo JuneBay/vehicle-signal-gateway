@@ -173,8 +173,10 @@ uint32_t vsgw_hist_percentile(const vsgw_hist *h, double pct)
     for (int i = 0; i < VSGW_HIST_BUCKETS; ++i) {
         acc += h->bucket[i];
         if (acc >= target) {
+            /* The overflow bucket has no upper edge: report the true max. */
+            if (i == VSGW_HIST_BUCKETS - 1) return h->max_us;
             uint32_t edge = (i == 0) ? 1u : (1u << i);
-            return edge < h->max_us || i == VSGW_HIST_BUCKETS - 1 ? edge : h->max_us;
+            return edge < h->max_us ? edge : h->max_us;
         }
     }
     return h->max_us;

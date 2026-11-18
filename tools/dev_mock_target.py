@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "host"))
+from vsgw_host.hist import bucket_of  # noqa: E402
 from vsgw_host.wire import PORT_CTRL, PORT_FRAMES, PORT_STATS, Catalogue, parse_batch  # noqa: E402
 
 cat = Catalogue.load(ROOT / "spec" / "vehicle.json")
@@ -76,12 +77,16 @@ while True:
         p99 = int(base * random.uniform(1.5, 3))
         mx = int(p99 * random.uniform(1.1, 2))
         w_missed = 1 if mx > deadline[cls] else 0
+        buckets = [0] * 24
+        buckets[bucket_of(base)] += 98
+        buckets[bucket_of(p99)] += 1
+        buckets[bucket_of(mx)] += 1
         missed[name] += w_missed
         n = state["per_cls"][cls] // 1
         counts[name] = n
         lst.append({"name": name, "cls": cls, "prio": cat.classes[cls]["priority"] if state["mode"] == "priority" else 20,
                     "deadline_us": deadline[cls], "count": n, "missed": missed[name], "dropped": 0,
-                    "max_us": mx, "w_count": 100, "w_missed": w_missed, "w_p50": base, "w_p99": p99,
-                    "w_max": mx, "buckets": [0] * 24})
-    msg = {"t": time.monotonic(), "mode": state["mode"], "load": state["load"], "rx_frames": state["rx"], "bad": 0, "subs": lst}
+                    "max_us": mx, "w_reports": 1, "w_count": 100, "w_missed": w_missed, "w_p50": base, "w_p99": p99,
+                    "w_max": mx, "buckets": buckets})
+    msg = {"source": "mock", "t": time.monotonic(), "mode": state["mode"], "load": state["load"], "rx_frames": state["rx"], "bad": 0, "subs": lst}
     out.sendto(json.dumps(msg).encode(), (state["host"], PORT_STATS))

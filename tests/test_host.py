@@ -69,6 +69,9 @@ class SimulatorRateTest(unittest.TestCase):
             for cid, _ in parse_batch(data)[2]:
                 counts[cid] = counts.get(cid, 0) + 1
         state.running = False
+        rx.close()
+        sim._thread.join(1.0)
+        sim.sock.close()
         for msg in CAT.messages:
             expected = 2000 / msg.period_ms
             got = counts.get(msg.can_id, 0)

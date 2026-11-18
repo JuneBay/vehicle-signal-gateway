@@ -79,6 +79,60 @@ static void test_hist(void)
     CHECK(h.count == 1000 && h.missed == 100 && h.max_us == 1000);
     CHECK(vsgw_hist_percentile(&h, 50) == 512);
     CHECK(vsgw_hist_percentile(&h, 100) == 1000);
+
+    /* overflow bucket (>= 2^22 us) must report the real maximum */
+    vsgw_hist o; vsgw_hist_reset(&o);
+    vsgw_hist_add(&o, 10, 0);
+    vsgw_hist_add(&o, 20000000u, 0);
+    CHECK(vsgw_hist_percentile(&o, 100) == 20000000u);
+    CHECK(o.bucket[VSGW_HIST_BUCKETS - 1] == 1);
+
+    /* merge keeps every field */
+    vsgw_hist a, b; vsgw_hist_reset(&a); vsgw_hist_reset(&b);
+    vsgw_hist_add(&a, 5, 4); vsgw_hist_add(&b, 300, 100); b.dropped = 2;
+    vsgw_hist_merge(&a, &b);
+    CHECK(a.count == 2 && a.missed == 2 && a.dropped == 2 && a.max_us == 300 && a.sum_us == 305);
+}
+
+/* Malformed and hostile datagrams must be rejected without touching memory
+ * outside the buffer. A simple xorshift drives the mutations. */
+static void test_parse_robust(void)
+{
+    vsgw_can_frame f[VSGW_MAX_BATCH], g[VSGW_MAX_BATCH];
+    memset(f, 0, sizeof f);
+    uint8_t buf[VSGW_BATCH_HDR_SIZE + VSGW_MAX_BATCH * VSGW_FRAME_WIRE_SIZE];
+    int n = vsgw_build_batch(buf, sizeof buf, 1, 0, f, VSGW_MAX_BATCH);
+    CHECK(n == (int)sizeof buf);
+    CHECK(vsgw_build_batch(buf, sizeof buf - 1, 1, 0, f, VSGW_MAX_BATCH) == -1);
+    CHECK(vsgw_build_batch(buf, sizeof buf, 1, 0, f, VSGW_MAX_BATCH + 1) == -1);
+
+    /* count field larger than the maximum */
+    uint8_t big[sizeof buf];
+    memcpy(big, buf, sizeof buf);
+    big[4] = (uint8_t)(VSGW_MAX_BATCH + 1);
+    CHECK(vsgw_parse_batch(big, sizeof big, NULL, g, VSGW_MAX_BATCH) == -1);
+
+    /* max_out smaller than count: only max_out frames are written */
+    g[2].can_id = 0xDEADu;
+    CHECK(vsgw_parse_batch(buf, sizeof buf, NULL, g, 2) == 2);
+    CHECK(g[2].can_id == 0xDEADu);
+
+    /* oversized dlc is clamped to 8 */
+    buf[VSGW_BATCH_HDR_SIZE + 4] = 200;
+    CHECK(vsgw_parse_batch(buf, sizeof buf, NULL, g, VSGW_MAX_BATCH) == VSGW_MAX_BATCH);
+    CHECK(g[0].dlc == 8);
+
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (int round = 0; round < 20000; ++round) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        size_t len = (size_t)(x % sizeof buf);
+        uint8_t m[sizeof buf];
+        memcpy(m, buf, sizeof buf);
+        m[(x >> 16) % sizeof buf] ^= (uint8_t)(x >> 40);
+        int k = vsgw_parse_batch(m, len, NULL, g, VSGW_MAX_BATCH);
+        CHECK(k >= -1 && k <= VSGW_MAX_BATCH);
+        if (k > 0) CHECK(len >= VSGW_BATCH_HDR_SIZE + (size_t)k * VSGW_FRAME_WIRE_SIZE);
+    }
 }
 
 int main(void)
@@ -88,6 +142,7 @@ int main(void)
     test_batch();
     test_index();
     test_hist();
+    test_parse_robust();
     printf(g_fail ? "%d check(s) failed\n" : "all tests passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

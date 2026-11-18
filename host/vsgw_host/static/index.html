@@ -42,6 +42,22 @@
   canvas { width: 100%; height: 110px; display: block; }
   .legend { color: var(--muted); font-size: 11px; margin-top: 4px; }
   .empty { color: var(--muted); padding: 30px; text-align: center; }
+  .mock { display: none; background: #4a1f1f; color: #ffd0d0; border: 1px solid #7a2f2f; border-radius: 10px;
+          padding: 10px 14px; font-weight: 600; }
+  body.is-mock .mock { display: block; }
+  .compare { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .compare .head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .compare h2 { font-size: 15px; margin: 0; }
+  .compare .note { color: var(--muted); font-size: 12px; }
+  .compare .actions { margin-left: auto; display: flex; gap: 6px; }
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 13px; }
+  th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+  th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+  td.bad { color: var(--bad); font-weight: 600; }
+  td .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  tr.group td { border-bottom: 0; padding-top: 12px; color: var(--muted); font-size: 12px; text-align: left; }
   @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -70,7 +86,25 @@
       <button data-cmd="reset">Reset stats</button>
     </div>
   </section>
+  <div class="mock">MOCK DATA - telemetry is coming from tools/dev_mock_target.py. These latencies are invented and are not results.</div>
   <section class="cards" id="cards"><div class="empty">No subscribers yet.</div></section>
+  <section class="compare">
+    <div class="head">
+      <h2>Scenario comparison</h2>
+      <span class="note">Every 250 ms window is filed under its scenario (mode, CPU load, comfort flood). The first 0.5 s after a change is skipped.</span>
+      <div class="actions">
+        <button id="cmp-reset">Clear</button>
+        <button id="cmp-save">Save results</button>
+      </div>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Subscriber</th><th>Mode</th><th>Prio</th><th>Time</th><th>Samples</th><th>p50</th><th>p99</th><th>p99.9</th><th>Max</th><th>Deadline</th><th>Misses</th><th>Miss %</th><th>Dropped</th></tr></thead>
+        <tbody id="cmp-body"><tr><td colspan="13" class="note">No data yet.</td></tr></tbody>
+      </table>
+    </div>
+    <div class="note" id="cmp-saved"></div>
+  </section>
 </main>
 <script>
 const COLORS = { SAFETY: getCss('--safety'), CONTROL: getCss('--control'), COMFORT: getCss('--comfort') };
@@ -135,10 +169,40 @@ function draw(cv, pts, deadline, color) {
   pts.forEach((p, i) => i ? g.lineTo(x(i), y(p.p99)) : g.moveTo(x(i), y(p.p99))); g.stroke();
 }
 
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+async function refreshCompare() {
+  let snap;
+  try { snap = await (await fetch('/compare')).json(); } catch (e) { return; }
+  const body = document.getElementById('cmp-body');
+  const rows = snap.rows || [];
+  if (!rows.length) { body.innerHTML = '<tr><td colspan="13" class="note">No data yet.</td></tr>'; return; }
+  let html = '', group = '';
+  rows.forEach(r => {
+    const g = `CPU load ${r.load} · comfort flood x${r.comfort_flood}`;
+    if (g !== group) { group = g; html += `<tr class="group"><td colspan="13">${esc(g)}</td></tr>`; }
+    const miss = r.missed > 0 ? ' class="bad"' : '';
+    html += `<tr><td><span class="dot" style="background:${COLORS[r.cls] || '#888'}"></span>${esc(r.subscriber)}</td>
+      <td>${esc(r.mode)}</td><td>${r.prio}</td><td>${r.seconds}s</td><td>${fmt(r.samples)}</td>
+      <td>${us(r.p50_us)}</td><td>${us(r.p99_us)}</td><td>${us(r.p999_us)}</td><td>${us(r.max_us)}</td>
+      <td>${us(r.deadline_us)}</td><td${miss}>${fmt(r.missed)}</td><td${miss}>${r.miss_pct.toFixed(3)}</td><td>${fmt(r.dropped)}</td></tr>`;
+  });
+  body.innerHTML = html;
+}
+setInterval(refreshCompare, 1000);
+document.getElementById('cmp-reset').addEventListener('click', async () => {
+  await post({ kind: 'compare_reset' }); refreshCompare();
+});
+document.getElementById('cmp-save').addEventListener('click', async () => {
+  const r = await (await post({ kind: 'export' })).json();
+  document.getElementById('cmp-saved').textContent = `Saved ${r.json} and ${r.csv}`;
+});
+
 const es = new EventSource('/events');
 es.onmessage = ev => {
   const t = JSON.parse(ev.data);
   if (t.waiting) return;
+  document.body.classList.toggle('is-mock', t.source === 'mock');
   const mode = document.getElementById('mode');
   mode.textContent = t.mode; mode.className = 'pill ' + t.mode;
   document.getElementById('b-prio').classList.toggle('on', t.mode === 'priority');
