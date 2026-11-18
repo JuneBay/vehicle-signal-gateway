@@ -1,9 +1,10 @@
 /*
  * vsgw-load - CPU and memory load generator used to stress the gateway.
  *
- *   vsgw-load -t <threads> -p <priority> -k int|float|mem|mix
+ *   vsgw-load -t <threads> -p <priority> -k int|float|mem|mix [-d seconds]
  *
- * Every thread runs at the given priority (SCHED_RR) until SIGTERM.
+ * Every thread runs at the given priority (SCHED_RR) until SIGTERM, or until
+ * -d seconds have passed.
  */
 #include <pthread.h>
 #include <sched.h>
@@ -70,9 +71,10 @@ static void *worker(void *arg)
 
 int main(int argc, char **argv)
 {
-    int threads = 1, opt;
-    while ((opt = getopt(argc, argv, "t:p:k:")) != -1) {
+    int threads = 1, opt, max_seconds = 0;
+    while ((opt = getopt(argc, argv, "t:p:k:d:")) != -1) {
         if (opt == 't') threads = atoi(optarg);
+        else if (opt == 'd') max_seconds = atoi(optarg);
         else if (opt == 'p') g_prio = atoi(optarg);
         else if (opt == 'k') {
             g_kind = strcmp(optarg, "int") == 0 ? 0 : strcmp(optarg, "float") == 0 ? 1
@@ -82,6 +84,8 @@ int main(int argc, char **argv)
     if (threads < 1) threads = 1;
     if (threads > 64) threads = 64;
     signal(SIGTERM, on_term);
+    signal(SIGALRM, on_term);   /* -d: stop by itself even if nobody asks */
+    if (max_seconds > 0) alarm((unsigned)max_seconds);
     signal(SIGINT, on_term);
     pthread_t th[64];
     for (long i = 0; i < threads; ++i) pthread_create(&th[i], NULL, worker, (void *)i);

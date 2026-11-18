@@ -51,6 +51,14 @@ struct _iofunc_ocb;
 #define QUEUE_LEN     2048       /* samples per subscriber, power of two */
 #define DISPATCH_THREADS 4
 #define INGEST_PRIORITY  62
+/* Harness threads and the load generator. io-sock, the QNX network stack,
+ * runs at priority 21 on the QNX 8.0 QEMU image. Anything above it starves
+ * the network, including the commands that would stop the load, so the load
+ * always stays below 21 and the harness threads stay above the load. */
+#define LOAD_PRIORITY      15   /* priority mode: above COMFORT, below io-sock */
+#define CONTROL_PRIORITY   50   /* commands must get through under load */
+#define TELEMETRY_PRIORITY 25   /* above any load, below CONTROL */
+#define LOAD_MAX_SECONDS   "300"/* load generator stops itself after this */
 
 extern char **environ;
 
@@ -271,17 +279,18 @@ static void load_stop(void)
 }
 
 /* threads, kind = int|float|mem|mix. Priority follows the mode: in priority
- * mode the load runs between CONTROL and COMFORT; in flat mode it competes
- * with everything at the flat priority. */
+ * mode the load runs above COMFORT and below CONTROL (and below io-sock); in
+ * flat mode it competes with the gateway and subscribers at the flat
+ * priority. The load generator exits by itself after LOAD_MAX_SECONDS. */
 static void load_start(int threads, const char *kind)
 {
     load_stop();
-    int prio = g_mode == VSGW_MODE_FLAT ? VSGW_FLAT_PRIORITY : 30;
+    int prio = g_mode == VSGW_MODE_FLAT ? VSGW_FLAT_PRIORITY : LOAD_PRIORITY;
     char path[300], t[16], p[16];
     snprintf(path, sizeof path, "%s/vsgw-load", g_self_dir);
     snprintf(t, sizeof t, "%d", threads);
     snprintf(p, sizeof p, "%d", prio);
-    char *argv[] = { path, "-t", t, "-p", p, "-k", (char *)kind, NULL };
+    char *argv[] = { path, "-t", t, "-p", p, "-k", (char *)kind, "-d", LOAD_MAX_SECONDS, NULL };
     pid_t pid;
     int rc = posix_spawn(&pid, path, NULL, NULL, argv, environ);
     if (rc != 0) { logf_("spawn %s: %s", path, strerror(rc)); return; }
@@ -325,6 +334,7 @@ static void *control_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np(pthread_self(), "control");
+    set_self_priority(CONTROL_PRIORITY, SCHED_FIFO);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
@@ -440,6 +450,7 @@ static void *telemetry_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np(pthread_self(), "telemetry");
+    set_self_priority(TELEMETRY_PRIORITY, SCHED_FIFO);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     static char buf[8192];
     for (;;) {

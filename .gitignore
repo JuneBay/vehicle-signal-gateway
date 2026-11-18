@@ -4,7 +4,8 @@ __pycache__/
 *.pyc
 *.obj
 *.exe
-results/MOCK-*
+# measured results stay internal (QNX licence 4.6(i))
+results/
 # QNX SDP files, images and licences must never be committed (licence 4.2.2, 4.6(g))
 qnx800/
 *.ifs
