@@ -1,6 +1,6 @@
 /*
  * vsgw_qnx.h - QNX-only interface between the gateway resource manager
- * (/dev/vsgw/*) and its clients. Requires QNX SDP 8.0 headers.
+ * (/dev/vsgw/sub, /dev/vsgw/stats) and its clients. Requires QNX SDP 8.0 headers.
  */
 #ifndef VSGW_QNX_H
 #define VSGW_QNX_H

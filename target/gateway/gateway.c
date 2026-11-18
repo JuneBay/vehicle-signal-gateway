@@ -7,7 +7,7 @@
  *                     /dev/vsgw/stats (resource manager: plain-text stats)
  *
  * QNX features used:
- *   - resource manager framework (iofunc/dispatch) for /dev/vsgw/*
+ *   - resource manager framework (iofunc/dispatch) for /dev/vsgw/sub and stats
  *   - registered pulse events + MsgDeliverEvent() for "data ready"
  *   - message-passing priority inheritance: a subscriber's read() is served
  *     by a gateway thread running at that subscriber's priority
@@ -15,6 +15,13 @@
  *   - ClockCycles() timestamps for end-to-end latency
  *   - SCHED_FIFO priorities per criticality class
  */
+/* The resource manager handlers take the standard iofunc OCB. These must be
+ * defined before any QNX header pulls in <sys/resmgr.h>, otherwise
+ * RESMGR_OCB_T defaults to void. */
+struct _iofunc_ocb;
+#define RESMGR_OCB_T struct _iofunc_ocb
+#define IOFUNC_OCB_T struct _iofunc_ocb
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
