@@ -96,11 +96,12 @@ def make_handler(hub: Hub, cmp: Comparison, sim_state: SimState, target: str, me
             self._send(code, json.dumps(obj).encode(), "application/json")
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
                 self._send(200, (HERE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
-            elif self.path == "/compare":
+            elif path == "/compare":
                 self._json(cmp.snapshot())
-            elif self.path == "/events":
+            elif path == "/events":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")

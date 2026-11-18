@@ -116,6 +116,32 @@ class CompareTests(unittest.TestCase):
             self.assertIn("p99_us", c.read_text().splitlines()[0])
 
 
+class ConsoleHttpTests(unittest.TestCase):
+    def test_routes(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from vsgw_host.console import Hub, make_handler
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Hub(), Comparison(), SimState(), "127.0.0.1", {}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            for path in ("/", "/index.html", "/?view=public"):
+                with urllib.request.urlopen(base + path, timeout=5) as r:
+                    self.assertEqual(r.status, 200, path)
+                    self.assertIn(b"Signal Gateway Console", r.read())
+            with urllib.request.urlopen(base + "/compare?x=1", timeout=5) as r:
+                self.assertIn("rows", json.loads(r.read()))
+            req = urllib.request.Request(base + "/cmd", data=b'{"kind":"target","text":"rm -rf /"}', method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(cm.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class ConsoleTests(unittest.TestCase):
     def test_target_command_allowlist(self):
         for ok in ("mode flat", "mode priority", "load 8 mix", "load off", "kill infotainment", "reset"):

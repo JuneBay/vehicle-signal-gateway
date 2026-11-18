@@ -1,4 +1,4 @@
-<!-- DRAFT 2026-11-19. Items marked TODO need a run on QNX 8.0 before submission. -->
+<!-- DRAFT 2026-11-19. Built and run on QNX 8.0 (QEMU). Remaining TODO: licence, public name. -->
 # Vehicle Signal Gateway for QNX 8.0
 
 *(working title)*
@@ -61,6 +61,27 @@ doesn't describe any real vehicle.
    histogram every 250 ms.
 4. **`vsgw-load` (C).** Integer, floating-point and memory stress threads at a chosen priority.
 
+## Priority layout
+
+| Thread | Priority | Policy | Why |
+|--------|---------:|--------|-----|
+| gateway ingest (UDP receive, decode, fan-out) | 62 | FIFO | first in line for every frame |
+| `brake_ecu` subscriber (SAFETY) | 60 | FIFO | class priority |
+| gateway control (commands) | 50 | FIFO | must stay reachable under any load |
+| `dashboard` subscriber (CONTROL) | 40 | FIFO | class priority |
+| gateway telemetry | 25 | FIFO | above any test load |
+| io-sock (QNX network stack, image default) | 21 | RR | not changed by this project |
+| `vsgw-load` in per-class mode | 15 | RR | above COMFORT, below the network stack |
+| `infotainment` subscriber (COMFORT) | 12 | FIFO | class priority |
+
+In flat mode the gateway ingest thread, the subscribers and the load all run at 20 (round robin).
+
+The first version ran the load at 30. That starved io-sock, so frames stopped arriving, and the
+command to stop the load could not get in either. A receive path is only as fast as the
+network stack below it: any background work has to stay under io-sock, and anything that must
+stay reachable has to sit above the background work. The load generator also stops itself
+after 300 seconds (`vsgw-load -d`), so a lost command can't leave the target stuck.
+
 ## QNX-specific technology used
 
 | What | Where |
@@ -79,12 +100,21 @@ doesn't describe any real vehicle.
 
 ### Requirements
 
-1. QNX Software Development Platform **8.0**, from the free non-commercial QNX Everywhere programme.
-2. Target: the QNX 8.0 QEMU image (`com.qnx.qnx800.quickstart.qemu`) on Ubuntu 22.04 or 24.04.
-   On Windows, Ubuntu under WSL2 can host it.
-   <!-- TODO: confirm the exact image name, boot command and that it runs under WSL2. -->
-3. Toolchain: `qcc` from SDP 8.0 (variant `gcc_ntox86_64`; `gcc_ntoaarch64le` for a Raspberry Pi 4/5).
-4. Host: Python 3.10 or newer. No third-party packages.
+1. QNX Software Development Platform **8.0** (free non-commercial licence from QNX Everywhere),
+   installed with QNX Software Center. Tested with baseline `com.qnx.qnx800` and patch set 806.
+2. A Linux host for the QEMU target: Ubuntu 22.04 or 24.04 with `qemu-system-x86_64`
+   (tested: Ubuntu 24.04 under WSL2 on Windows 11, QEMU 8.2.2, KVM available).
+3. Toolchain: `qcc` from SDP 8.0, variant `gcc_ntox86_64` (`gcc_ntoaarch64le` for a Raspberry Pi 4/5).
+4. Host tools: Python 3.10 or newer, no third-party packages; `ssh`/`scp`.
+
+### Quick start (one command)
+
+```sh
+scripts/demo_up.sh          # build, make the QNX image, boot QEMU, deploy, start the console
+scripts/demo_up.sh --down   # stop everything
+```
+
+The steps below are what the script does.
 
 ### 1. Build the target programs
 
@@ -97,30 +127,46 @@ make                    # x86_64 for QEMU
 
 The outputs go to `target/build/x86_64/`: `vsgw-gateway`, `vsgw-sub`, `vsgw-load` and `run_demo.sh`.
 
-### 2. Start the QNX target and copy the programs
+### 2. Build and boot the QNX 8.0 target in QEMU
 
-<!-- TODO: replace with the commands actually used. Plan: QEMU user-mode networking with
-     UDP forwards hostfwd=udp::29500-:29500 and hostfwd=udp::29502-:29502; the target
-     reaches the host at 10.0.2.2 for telemetry on udp/29501. -->
-
-Copy `target/build/x86_64/` to the target (for example `/tmp/vsgw`). Then, as root:
+`mkqnximage` (part of SDP 8.0) builds the image. Its own `runimage` expects a network
+bridge (`brctl`, `dnsmasq`, root), so [`target/qemu/run_qemu.sh`](target/qemu/run_qemu.sh)
+boots the same image with QEMU user-mode networking and port forwards instead:
 
 ```sh
-cd /tmp/vsgw
-./run_demo.sh           # add -f to start in flat-priority mode
-cat /dev/vsgw/stats     # plain-text statistics at any time
+mkdir -p ~/vsgw-vm && cd ~/vsgw-vm
+mkqnximage --type=qemu --arch=x86_64 --cpu=2 --ram=1G     --ssh-ident=$HOME/.ssh/id_ed25519.pub --hostname=vsgw --noprompt
+path/to/vsgw/target/qemu/run_qemu.sh ~/vsgw-vm &     # serial console log: output/serial.log
+ssh -p 2222 root@127.0.0.1 uname -a                   # QNX vsgw 8.0.0 ... x86_64
 ```
+
+| Host | Guest | Use |
+|------|-------|-----|
+| udp/29500 | udp/29500 | frames, host to target |
+| udp/29502 | udp/29502 | commands, host to target |
+| tcp/2222 | tcp/22 | ssh |
+| 127.0.0.1:29501 | 10.0.2.2:29501 | telemetry, target to host |
+
+Copy the programs to the target and start the gateway and its three subscribers:
+
+```sh
+cd target && qemu/deploy.sh          # copies build/x86_64 to /data/vsgw and runs run_demo.sh
+ssh -p 2222 root@127.0.0.1 cat /dev/vsgw/stats
+```
+
+On the target, `./run_demo.sh -f` starts in flat-priority mode instead.
 
 ### 3. Start the host console
 
 ```sh
 cd host
-python -m vsgw_host.console --target <target-ip>
+python -m vsgw_host.console --target 127.0.0.1        # QEMU with the forwards above
 # or replay a recorded bus log:
-python -m vsgw_host.console --target <target-ip> --replay drive.log --loop
+python -m vsgw_host.console --target 127.0.0.1 --replay drive.log --loop
 ```
 
-Open http://127.0.0.1:8080/. The buttons switch the scheduling mode, start CPU load,
+Open http://127.0.0.1:8080/ (or http://127.0.0.1:8080/?view=public, which shows only
+whether deadlines were met, without figures). The buttons switch the scheduling mode, start CPU load,
 flood the comfort class and kill the infotainment subscriber. The **Scenario comparison**
 table groups every 250 ms window by mode, load and flood level. **Save results** writes
 JSON and CSV to `results/`.

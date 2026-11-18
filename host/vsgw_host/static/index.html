@@ -58,6 +58,17 @@
   td.bad { color: var(--bad); font-weight: 600; }
   td .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
   tr.group td { border-bottom: 0; padding-top: 12px; color: var(--muted); font-size: 12px; text-align: left; }
+  /* public view (?view=public): deadline met / missed only, no figures */
+  .verdict, .strip, .public-note { display: none; }
+  body.public .kpis, body.public canvas, body.public .legend, body.public .num,
+  body.public #cmp-save, body.public #cmp-saved { display: none; }
+  body.public .verdict { display: block; font-size: 22px; font-weight: 700; margin: 6px 0 10px; }
+  body.public .strip { display: flex; gap: 2px; height: 22px; }
+  body.public .public-note { display: block; color: var(--muted); font-size: 12px; }
+  .verdict.ok { color: var(--ok); } .verdict.bad { color: var(--bad); } .verdict.idle { color: var(--muted); }
+  .strip i { flex: 1; border-radius: 2px; background: #2a3038; }
+  .strip i.ok { background: #2f7d52; } .strip i.bad { background: #c94444; }
+  td.ok { color: var(--ok); font-weight: 600; } td.idle { color: var(--muted); }
   @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -99,14 +110,17 @@
     </div>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>Subscriber</th><th>Mode</th><th>Prio</th><th>Time</th><th>Samples</th><th>p50</th><th>p99</th><th>p99.9</th><th>Max</th><th>Deadline</th><th>Misses</th><th>Miss %</th><th>Dropped</th></tr></thead>
+        <thead id="cmp-head"></thead>
         <tbody id="cmp-body"><tr><td colspan="13" class="note">No data yet.</td></tr></tbody>
       </table>
     </div>
     <div class="note" id="cmp-saved"></div>
   </section>
+  <div class="public-note">The gateway's own two settings on the same QNX 8.0 target under the same load. Measured on QEMU. Not a benchmark of any operating system.</div>
 </main>
 <script>
+const PUBLIC = new URLSearchParams(location.search).get('view') === 'public';
+document.body.classList.toggle('public', PUBLIC);
 const COLORS = { SAFETY: getCss('--safety'), CONTROL: getCss('--control'), COMFORT: getCss('--comfort') };
 function getCss(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
 const history = {};          // name -> array of {p99, max, deadline}
@@ -135,7 +149,7 @@ function card(s) {
         <div class="kpi"><div class="v" data-k="max"></div><div class="l">max (250 ms)</div></div>
         <div class="kpi"><div class="v" data-k="missed"></div><div class="l">deadline misses</div></div>
         <div class="kpi"><div class="v" data-k="count"></div><div class="l">samples</div></div>
-      </div><canvas></canvas>
+      </div><div class="verdict"></div><div class="strip"></div><canvas></canvas>
       <div class="legend">Latency from UDP ingest to subscriber handling, log scale. Dashed line = deadline.</div>`;
     const cards = document.getElementById('cards');
     cards.querySelector('.empty')?.remove();
@@ -143,7 +157,14 @@ function card(s) {
   }
   el.querySelector('.bar').style.background = COLORS[s.cls] || '#888';
   el.querySelector('h2').textContent = s.name;
-  el.querySelector('.meta').textContent = `${s.cls} · priority ${s.prio} · deadline ${us(s.deadline_us)} · dropped ${fmt(s.dropped)}`;
+  el.querySelector('.meta').textContent = PUBLIC
+    ? `${s.cls} · priority ${s.prio} · deadline ${us(s.deadline_us)}`
+    : `${s.cls} · priority ${s.prio} · deadline ${us(s.deadline_us)} · dropped ${fmt(s.dropped)}`;
+  const st = state(s.w_count, s.w_missed);
+  const v = el.querySelector('.verdict');
+  v.className = 'verdict ' + st;
+  v.textContent = st === 'ok' ? 'Deadlines met' : st === 'bad' ? 'Deadline missed' : 'No samples delivered';
+  el.querySelector('.strip').innerHTML = (history[s.name] || []).map(p => `<i class="${p.st}"></i>`).join('');
   el.querySelector('[data-k=p99]').textContent = us(s.w_p99);
   el.querySelector('[data-k=max]').textContent = us(s.w_max);
   const m = el.querySelector('[data-k=missed]');
@@ -151,6 +172,8 @@ function card(s) {
   el.querySelector('[data-k=count]').textContent = fmt(s.count);
   draw(el.querySelector('canvas'), history[s.name], s.deadline_us, COLORS[s.cls]);
 }
+
+function state(count, missed) { return count > 0 ? (missed > 0 ? 'bad' : 'ok') : 'idle'; }
 
 function draw(cv, pts, deadline, color) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
@@ -163,24 +186,38 @@ function draw(cv, pts, deadline, color) {
   g.setLineDash([4, 4]); g.strokeStyle = '#aab'; g.beginPath(); g.moveTo(0, y(deadline)); g.lineTo(w, y(deadline)); g.stroke(); g.setLineDash([]);
   if (!pts || pts.length < 2) return;
   const x = i => w - (pts.length - 1 - i) * (w / (HIST_LEN - 1));
+  const q = pts.filter(p => p.p99 !== null);
+  if (q.length < 2) return;
   g.strokeStyle = color; g.globalAlpha = .35; g.beginPath();
-  pts.forEach((p, i) => i ? g.lineTo(x(i), y(p.max)) : g.moveTo(x(i), y(p.max))); g.stroke();
+  q.forEach((p, i) => i ? g.lineTo(x(pts.indexOf(p)), y(p.max)) : g.moveTo(x(pts.indexOf(p)), y(p.max))); g.stroke();
   g.globalAlpha = 1; g.lineWidth = 2; g.beginPath();
-  pts.forEach((p, i) => i ? g.lineTo(x(i), y(p.p99)) : g.moveTo(x(i), y(p.p99))); g.stroke();
+  q.forEach((p, i) => i ? g.lineTo(x(pts.indexOf(p)), y(p.p99)) : g.moveTo(x(pts.indexOf(p)), y(p.p99))); g.stroke();
 }
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+document.getElementById('cmp-head').innerHTML = PUBLIC
+  ? '<tr><th>Subscriber</th><th>Mode</th><th>Prio</th><th>Deadline</th><th>Result</th></tr>'
+  : '<tr><th>Subscriber</th><th>Mode</th><th>Prio</th><th>Time</th><th>Samples</th><th>p50</th><th>p99</th><th>p99.9</th><th>Max</th><th>Deadline</th><th>Misses</th><th>Miss %</th><th>Dropped</th></tr>';
+const NCOL = PUBLIC ? 5 : 13;
 
 async function refreshCompare() {
   let snap;
   try { snap = await (await fetch('/compare')).json(); } catch (e) { return; }
   const body = document.getElementById('cmp-body');
   const rows = snap.rows || [];
-  if (!rows.length) { body.innerHTML = '<tr><td colspan="13" class="note">No data yet.</td></tr>'; return; }
+  if (!rows.length) { body.innerHTML = `<tr><td colspan="${NCOL}" class="note">No data yet.</td></tr>`; return; }
   let html = '', group = '';
   rows.forEach(r => {
     const g = `CPU load ${r.load} · comfort flood x${r.comfort_flood}`;
-    if (g !== group) { group = g; html += `<tr class="group"><td colspan="13">${esc(g)}</td></tr>`; }
+    if (g !== group) { group = g; html += `<tr class="group"><td colspan="${NCOL}">${esc(g)}</td></tr>`; }
+    if (PUBLIC) {
+      const st = state(r.samples, r.missed);
+      const txt = st === 'ok' ? 'All deadlines met' : st === 'bad' ? 'Deadlines missed' : 'No samples delivered';
+      html += `<tr><td><span class="dot" style="background:${COLORS[r.cls] || '#888'}"></span>${esc(r.subscriber)}</td>
+        <td>${esc(r.mode)}</td><td>${r.prio}</td><td>${us(r.deadline_us)}</td><td class="${st}">${txt}</td></tr>`;
+      return;
+    }
     const miss = r.missed > 0 ? ' class="bad"' : '';
     html += `<tr><td><span class="dot" style="background:${COLORS[r.cls] || '#888'}"></span>${esc(r.subscriber)}</td>
       <td>${esc(r.mode)}</td><td>${r.prio}</td><td>${r.seconds}s</td><td>${fmt(r.samples)}</td>
@@ -207,12 +244,13 @@ es.onmessage = ev => {
   mode.textContent = t.mode; mode.className = 'pill ' + t.mode;
   document.getElementById('b-prio').classList.toggle('on', t.mode === 'priority');
   document.getElementById('b-flat').classList.toggle('on', t.mode === 'flat');
-  document.getElementById('status').textContent =
-    `frames received by target ${fmt(t.rx_frames)} · load ${t.load} · sent ${fmt(t.host?.frames_sent || 0)} · comfort flood x${t.host?.comfort_flood || 1}`;
+  document.getElementById('status').textContent = PUBLIC
+    ? `QNX 8.0 target · CPU load ${t.load} · comfort flood x${t.host?.comfort_flood || 1}`
+    : `frames received by target ${fmt(t.rx_frames)} · load ${t.load} · sent ${fmt(t.host?.frames_sent || 0)} · comfort flood x${t.host?.comfort_flood || 1}`;
   const order = { SAFETY: 0, CONTROL: 1, COMFORT: 2 };
   (t.subs || []).sort((a, b) => order[a.cls] - order[b.cls]).forEach(s => {
     const h = history[s.name] || (history[s.name] = []);
-    if (s.w_count > 0) h.push({ p99: s.w_p99, max: s.w_max });
+    h.push({ p99: s.w_count > 0 ? s.w_p99 : null, max: s.w_max, st: state(s.w_count, s.w_missed) });
     if (h.length > HIST_LEN) h.shift();
     card(s);
   });
