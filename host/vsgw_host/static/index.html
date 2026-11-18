@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signal Gateway Console</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #262c35; --text: #e6e9ee; --muted: #8a93a1;
+    --safety: #ff5d5d; --control: #f5b942; --comfort: #4fb3ff; --ok: #46c37b; --bad: #ff5d5d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 18px 24px 8px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .status { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+  .pill.priority { background: #1d3a2a; color: var(--ok); }
+  .pill.flat { background: #3a1d1d; color: var(--bad); }
+  main { padding: 8px 24px 24px; display: grid; gap: 16px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+              background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .controls .group { display: flex; gap: 6px; align-items: center; padding-right: 12px; border-right: 1px solid var(--line); }
+  .controls .group:last-child { border-right: 0; }
+  .controls label { color: var(--muted); font-size: 12px; margin-right: 4px; }
+  button { background: #222832; color: var(--text); border: 1px solid #333b47; border-radius: 7px;
+           padding: 6px 11px; font: inherit; cursor: pointer; }
+  button:hover { border-color: #55606f; }
+  button.on { background: #2b3542; border-color: #7a8697; }
+  button.danger { border-color: #6b2f2f; color: #ffb3b3; }
+  input[type=range] { width: 120px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; position: relative; }
+  .card .bar { position: absolute; left: 0; top: 0; bottom: 0; width: 4px; border-radius: 10px 0 0 10px; }
+  .card h2 { font-size: 15px; margin: 0 0 2px; }
+  .card .meta { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+  .kpi .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .kpi .v.bad { color: var(--bad); }
+  canvas { width: 100%; height: 110px; display: block; }
+  .legend { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; }
+  @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Signal Gateway Console</h1>
+  <span id="mode" class="pill priority">priority</span>
+  <span class="status" id="status">waiting for target telemetry...</span>
+</header>
+<main>
+  <section class="controls">
+    <div class="group"><label>Scheduling</label>
+      <button data-cmd="mode priority" id="b-prio" class="on">Per-class priority</button>
+      <button data-cmd="mode flat" id="b-flat">Flat (comparison)</button>
+    </div>
+    <div class="group"><label>CPU load</label>
+      <button data-cmd="load off">Off</button>
+      <button data-cmd="load 2 mix">2 threads</button>
+      <button data-cmd="load 8 mix">8 threads</button>
+    </div>
+    <div class="group"><label>Comfort flood</label>
+      <input type="range" id="flood" min="1" max="100" value="1"><span id="flood-v" class="status">x1</span>
+    </div>
+    <div class="group"><label>Fault</label>
+      <button class="danger" data-cmd="kill infotainment">Kill infotainment</button>
+      <button data-cmd="reset">Reset stats</button>
+    </div>
+  </section>
+  <section class="cards" id="cards"><div class="empty">No subscribers yet.</div></section>
+</main>
+<script>
+const COLORS = { SAFETY: getCss('--safety'), CONTROL: getCss('--control'), COMFORT: getCss('--comfort') };
+function getCss(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+const history = {};          // name -> array of {p99, max, deadline}
+const HIST_LEN = 120;        // 30 s at 4 Hz
+
+function post(body) { return fetch('/cmd', { method: 'POST', body: JSON.stringify(body) }); }
+document.querySelectorAll('button[data-cmd]').forEach(b =>
+  b.addEventListener('click', () => post({ kind: 'target', text: b.dataset.cmd })));
+const flood = document.getElementById('flood');
+flood.addEventListener('input', () => {
+  document.getElementById('flood-v').textContent = 'x' + flood.value;
+  post({ kind: 'flood', value: +flood.value });
+});
+
+function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n); }
+function us(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + ' ms' : n + ' us'; }
+
+function card(s) {
+  let el = document.getElementById('card-' + s.name);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'card'; el.id = 'card-' + s.name;
+    el.innerHTML = `<div class="bar"></div><h2></h2><div class="meta"></div>
+      <div class="kpis">
+        <div class="kpi"><div class="v" data-k="p99"></div><div class="l">p99 (250 ms)</div></div>
+        <div class="kpi"><div class="v" data-k="max"></div><div class="l">max (250 ms)</div></div>
+        <div class="kpi"><div class="v" data-k="missed"></div><div class="l">deadline misses</div></div>
+        <div class="kpi"><div class="v" data-k="count"></div><div class="l">samples</div></div>
+      </div><canvas></canvas>
+      <div class="legend">Latency from UDP ingest to subscriber handling, log scale. Dashed line = deadline.</div>`;
+    const cards = document.getElementById('cards');
+    cards.querySelector('.empty')?.remove();
+    cards.appendChild(el);
+  }
+  el.querySelector('.bar').style.background = COLORS[s.cls] || '#888';
+  el.querySelector('h2').textContent = s.name;
+  el.querySelector('.meta').textContent = `${s.cls} · priority ${s.prio} · deadline ${us(s.deadline_us)} · dropped ${fmt(s.dropped)}`;
+  el.querySelector('[data-k=p99]').textContent = us(s.w_p99);
+  el.querySelector('[data-k=max]').textContent = us(s.w_max);
+  const m = el.querySelector('[data-k=missed]');
+  m.textContent = fmt(s.missed); m.classList.toggle('bad', s.w_missed > 0);
+  el.querySelector('[data-k=count]').textContent = fmt(s.count);
+  draw(el.querySelector('canvas'), history[s.name], s.deadline_us, COLORS[s.cls]);
+}
+
+function draw(cv, pts, deadline, color) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const lo = Math.log10(1), hi = Math.log10(200000);
+  const y = v => h - 4 - (Math.log10(Math.max(1, v)) - lo) / (hi - lo) * (h - 8);
+  g.strokeStyle = '#262c35'; g.lineWidth = 1;
+  [10, 100, 1000, 10000, 100000].forEach(v => { g.beginPath(); g.moveTo(0, y(v)); g.lineTo(w, y(v)); g.stroke(); });
+  g.setLineDash([4, 4]); g.strokeStyle = '#aab'; g.beginPath(); g.moveTo(0, y(deadline)); g.lineTo(w, y(deadline)); g.stroke(); g.setLineDash([]);
+  if (!pts || pts.length < 2) return;
+  const x = i => w - (pts.length - 1 - i) * (w / (HIST_LEN - 1));
+  g.strokeStyle = color; g.globalAlpha = .35; g.beginPath();
+  pts.forEach((p, i) => i ? g.lineTo(x(i), y(p.max)) : g.moveTo(x(i), y(p.max))); g.stroke();
+  g.globalAlpha = 1; g.lineWidth = 2; g.beginPath();
+  pts.forEach((p, i) => i ? g.lineTo(x(i), y(p.p99)) : g.moveTo(x(i), y(p.p99))); g.stroke();
+}
+
+const es = new EventSource('/events');
+es.onmessage = ev => {
+  const t = JSON.parse(ev.data);
+  if (t.waiting) return;
+  const mode = document.getElementById('mode');
+  mode.textContent = t.mode; mode.className = 'pill ' + t.mode;
+  document.getElementById('b-prio').classList.toggle('on', t.mode === 'priority');
+  document.getElementById('b-flat').classList.toggle('on', t.mode === 'flat');
+  document.getElementById('status').textContent =
+    `frames received by target ${fmt(t.rx_frames)} · load ${t.load} · sent ${fmt(t.host?.frames_sent || 0)} · comfort flood x${t.host?.comfort_flood || 1}`;
+  const order = { SAFETY: 0, CONTROL: 1, COMFORT: 2 };
+  (t.subs || []).sort((a, b) => order[a.cls] - order[b.cls]).forEach(s => {
+    const h = history[s.name] || (history[s.name] = []);
+    if (s.w_count > 0) h.push({ p99: s.w_p99, max: s.w_max });
+    if (h.length > HIST_LEN) h.shift();
+    card(s);
+  });
+  const live = new Set((t.subs || []).map(s => 'card-' + s.name));
+  document.querySelectorAll('.card').forEach(c => { c.style.opacity = live.has(c.id) ? 1 : .35; });
+};
+</script>
+</body>
+</html>

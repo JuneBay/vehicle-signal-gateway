@@ -1,0 +1,63 @@
+{
+  "name": "demo-vehicle",
+  "version": 1,
+  "comment": "Synthetic signal catalogue for the gateway demo. Message IDs and scaling are invented for this project and do not describe any real vehicle.",
+  "classes": {
+    "SAFETY":  { "id": 0, "priority": 60, "deadline_us": 1000 },
+    "CONTROL": { "id": 1, "priority": 40, "deadline_us": 5000 },
+    "COMFORT": { "id": 2, "priority": 12, "deadline_us": 50000 }
+  },
+  "messages": [
+    {
+      "id": "0x100", "name": "BrakeStatus", "class": "SAFETY", "period_ms": 2, "dlc": 8,
+      "signals": [
+        { "name": "BrakePedalPct",  "start": 0,  "length": 8,  "signed": false, "factor": 0.5, "offset": 0, "unit": "%" },
+        { "name": "BrakePressure",  "start": 8,  "length": 16, "signed": false, "factor": 0.1, "offset": 0, "unit": "bar" },
+        { "name": "AbsActive",      "start": 24, "length": 1,  "signed": false, "factor": 1,   "offset": 0, "unit": "" },
+        { "name": "BrakeCounter",   "start": 56, "length": 8,  "signed": false, "factor": 1,   "offset": 0, "unit": "" }
+      ]
+    },
+    {
+      "id": "0x110", "name": "Steering", "class": "SAFETY", "period_ms": 5, "dlc": 8,
+      "signals": [
+        { "name": "SteeringAngle",  "start": 0,  "length": 16, "signed": true,  "factor": 0.1, "offset": 0, "unit": "deg" },
+        { "name": "SteeringRate",   "start": 16, "length": 16, "signed": true,  "factor": 0.5, "offset": 0, "unit": "deg/s" },
+        { "name": "SteerCounter",   "start": 56, "length": 8,  "signed": false, "factor": 1,   "offset": 0, "unit": "" }
+      ]
+    },
+    {
+      "id": "0x200", "name": "WheelSpeeds", "class": "CONTROL", "period_ms": 10, "dlc": 8,
+      "signals": [
+        { "name": "WheelFL", "start": 0,  "length": 16, "signed": false, "factor": 0.01, "offset": 0, "unit": "km/h" },
+        { "name": "WheelFR", "start": 16, "length": 16, "signed": false, "factor": 0.01, "offset": 0, "unit": "km/h" },
+        { "name": "WheelRL", "start": 32, "length": 16, "signed": false, "factor": 0.01, "offset": 0, "unit": "km/h" },
+        { "name": "WheelRR", "start": 48, "length": 16, "signed": false, "factor": 0.01, "offset": 0, "unit": "km/h" }
+      ]
+    },
+    {
+      "id": "0x210", "name": "Powertrain", "class": "CONTROL", "period_ms": 10, "dlc": 8,
+      "signals": [
+        { "name": "EngineRpm",   "start": 0,  "length": 16, "signed": false, "factor": 0.25, "offset": 0,   "unit": "rpm" },
+        { "name": "ThrottlePct", "start": 16, "length": 8,  "signed": false, "factor": 0.4,  "offset": 0,   "unit": "%" },
+        { "name": "Gear",        "start": 24, "length": 4,  "signed": false, "factor": 1,    "offset": 0,   "unit": "" },
+        { "name": "CoolantTemp", "start": 32, "length": 8,  "signed": false, "factor": 1,    "offset": -40, "unit": "degC" }
+      ]
+    },
+    {
+      "id": "0x300", "name": "Climate", "class": "COMFORT", "period_ms": 100, "dlc": 4,
+      "signals": [
+        { "name": "CabinTemp", "start": 0,  "length": 8, "signed": false, "factor": 0.5, "offset": -20, "unit": "degC" },
+        { "name": "FanLevel",  "start": 8,  "length": 4, "signed": false, "factor": 1,   "offset": 0,   "unit": "" },
+        { "name": "AcOn",      "start": 12, "length": 1, "signed": false, "factor": 1,   "offset": 0,   "unit": "" }
+      ]
+    },
+    {
+      "id": "0x310", "name": "Infotainment", "class": "COMFORT", "period_ms": 50, "dlc": 8,
+      "signals": [
+        { "name": "Volume",      "start": 0,  "length": 8,  "signed": false, "factor": 1, "offset": 0, "unit": "" },
+        { "name": "MediaSource", "start": 8,  "length": 4,  "signed": false, "factor": 1, "offset": 0, "unit": "" },
+        { "name": "TrackId",     "start": 16, "length": 32, "signed": false, "factor": 1, "offset": 0, "unit": "" }
+      ]
+    }
+  ]
+}
