@@ -17,7 +17,7 @@
 #define VSGW_NAME_MAX 24
 
 enum vsgw_mode {
-    VSGW_MODE_PRIORITY = 0,   /* per-class priorities (the QNX way) */
+    VSGW_MODE_PRIORITY = 0,   /* per-class priorities */
     VSGW_MODE_FLAT     = 1    /* everything at one priority, for comparison */
 };
 

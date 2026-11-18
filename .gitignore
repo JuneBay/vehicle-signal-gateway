@@ -5,3 +5,12 @@ __pycache__/
 *.obj
 *.exe
 results/MOCK-*
+# QNX SDP files, images and licences must never be committed (licence 4.2.2, 4.6(g))
+qnx800/
+*.ifs
+*.img
+*.qcow2
+*.vmdk
+*.iso
+*.lic
+qnxsdp-env.sh

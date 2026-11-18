@@ -6,22 +6,23 @@
 A mixed-criticality signal gateway for a software-defined vehicle, running on QNX 8.0.
 It takes CAN-style frames, decodes them into signals and hands them to subscriber
 processes in priority order: brakes and steering first, dashboard second, infotainment last.
-It then measures whether the safety signals still meet their deadlines when the CPU is
-loaded and the infotainment domain floods the bus.
+Each subscriber checks its own signals against a deadline and counts the misses, so the
+gateway's configuration can be checked while the CPU is loaded and the infotainment domain
+floods the bus.
 
-The same scenario can be switched live between **per-class priorities** (the QNX way)
-and **one flat priority for everything**, so the difference that a real-time OS makes
-shows up as numbers on the same screen.
+The gateway's own configuration can be switched live between **per-class priorities** and
+**one flat priority for everything**. That lets a developer see, on one screen, how the
+gateway's priority settings affect its own signal delivery.
 
 > Category: **Automotive & Mobility** · Target: **QNX SDP 8.0 on QEMU (x86_64)** · Host: Windows or Linux
 
-## Why this needs a real-time OS
+## The problem
 
 A modern vehicle computer runs brake control and media playback side by side. When the
 less important side gets busy, the important side must not get late. A 1 ms brake-signal
 budget doesn't care how many album-art updates are queued.
 
-This gateway puts that in measurable form:
+The gateway assigns every signal to a class:
 
 | Class   | Example signals              | Priority | Deadline |
 |---------|------------------------------|---------:|---------:|
@@ -148,19 +149,27 @@ get a `MOCK-` prefix.
 Generated files: `common/catalogue_gen.c` (`python tools/gen_catalogue.py`) and
 `tests/vectors/frames.txt` (`python tools/make_vectors.py`).
 
-## Results
+## Gateway behaviour
 
-<!-- TODO: fill from a saved results/run-*.json taken on the QNX target. No numbers
-     are claimed until then. -->
+<!-- TODO (on hold): whether any measured numbers may be published here is undecided.
+     The QNX non-commercial licence (section 4.6(i)) forbids publishing results of a
+     performance or functional evaluation of QNX software without BlackBerry's written
+     approval. Until that is settled, keep this section to what the gateway does, with no
+     latency figures and no comparison against any other operating system. -->
 
-| Scenario | Subscriber | Mode | p99 | max | deadline misses |
-|----------|------------|------|----:|----:|----------------:|
-| 8-thread load, comfort flood x50 | brake_ecu | per-class priority | TODO | TODO | TODO |
-| 8-thread load, comfort flood x50 | brake_ecu | flat | TODO | TODO | TODO |
+The dashboard and `cat /dev/vsgw/stats` let you run the gateway in either configuration
+under the same load and see each subscriber's deadline-miss counter. This project is a
+gateway application and its test harness. It is not a benchmark of QNX or of any other
+operating system.
 
 **Measurement note.** On QEMU, latencies include jitter from the host operating system and
-the emulator. The numbers compare the two scheduling modes on the same setup. They are not
-a statement about QNX on real hardware.
+the emulator.
+
+## What's not in this repository
+
+This repository holds only the project's own source code. QNX SDP, QNX binaries, QNX
+target images and QEMU images aren't included and must not be added. Get them from
+QNX under your own licence.
 
 ## Repository layout
 
