@@ -31,8 +31,8 @@ class Cell:
     deadline_us: int
     prio: int
     hist: Hist = field(default_factory=Hist)
-    dropped_start: int | None = None
-    dropped_end: int = 0
+    dropped: int = 0                    # samples dropped while this scenario was running
+    last_dropped: int | None = None     # gateway counter at the previous packet, same run
     windows: int = 0
 
 
@@ -49,6 +49,23 @@ class Comparison:
         self.started = time.time()
         self._last_key: tuple[str, str, int] | None = None
         self._settle = 0
+        self.paused = False
+
+    def pause(self) -> None:
+        """Stop filing windows, e.g. while the target drains queues between
+        scenarios. Resuming counts as a scenario change (settle applies)."""
+        with self.lock:
+            self.paused = True
+            self._break_runs()
+
+    def resume(self) -> None:
+        with self.lock:
+            self.paused = False
+
+    def _break_runs(self) -> None:
+        self._last_key = None
+        for c in self.cells.values():
+            c.last_dropped = None
 
     def reset(self) -> None:
         with self.lock:
@@ -65,7 +82,10 @@ class Comparison:
                 self.cells.clear()
                 self.source = src
                 self._last_key = None
+            if self.paused:
+                return
             if key != self._last_key:
+                self._break_runs()
                 self._last_key = key
                 self._settle = SETTLE_WINDOWS
                 return
@@ -78,9 +98,10 @@ class Comparison:
                 if cell is None:
                     cell = Cell(str(s.get("cls")), int(s.get("deadline_us", 0)), int(s.get("prio", 0)))
                     self.cells[(key, name)] = cell
-                if cell.dropped_start is None:
-                    cell.dropped_start = int(s.get("dropped", 0))
-                cell.dropped_end = int(s.get("dropped", 0))
+                d = int(s.get("dropped", 0))
+                if cell.last_dropped is not None:
+                    cell.dropped += max(0, d - cell.last_dropped)
+                cell.last_dropped = d
                 if int(s.get("w_count", 0)) <= 0:
                     continue
                 cell.windows += 1
@@ -101,7 +122,7 @@ class Comparison:
                 "seconds": round(c.windows * 0.25, 2),
                 "samples": h.count, "missed": h.missed,
                 "miss_pct": round(100.0 * h.missed / h.count, 4) if h.count else 0.0,
-                "dropped": max(0, c.dropped_end - (c.dropped_start or 0)),
+                "dropped": c.dropped,
                 "p50_us": h.percentile(50), "p99_us": h.percentile(99),
                 "p999_us": h.percentile(99.9), "max_us": h.max_us,
             })
@@ -110,7 +131,7 @@ class Comparison:
         return out
 
     def snapshot(self) -> dict:
-        return {"source": self.source, "started": self.started, "rows": self.rows()}
+        return {"source": self.source, "started": self.started, "paused": self.paused, "rows": self.rows()}
 
     def export(self, directory: Path, meta: dict | None = None) -> tuple[Path, Path]:
         snap = self.snapshot()

@@ -18,7 +18,7 @@ KVM=()
 [ -w /dev/kvm ] && KVM=(-enable-kvm -cpu host)
 [ -f output/qemu.pid ] && kill "$(cat output/qemu.pid)" 2>/dev/null || true
 exec qemu-system-x86_64 \
-  -pidfile output/qemu.pid -nographic -serial file:output/serial.log -monitor none \
+  -pidfile output/qemu.pid -display none -serial file:output/serial.log -monitor none \
   -m "${RAM:-1G}" -smp "${CPUS:-2}" "${KVM[@]}" \
   -drive file=output/disk-qemu.vmdk,if=ide,id=drv0 \
   -netdev user,id=net0,hostfwd=udp::29500-:29500,hostfwd=udp::29502-:29502,hostfwd=tcp::2222-:22 \

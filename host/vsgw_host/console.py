@@ -143,6 +143,10 @@ def make_handler(hub: Hub, cmp: Comparison, sim_state: SimState, target: str, me
                 ctrl.sendto(text.encode(), (target, PORT_CTRL))
             elif kind == "compare_reset":
                 cmp.reset()
+            elif kind == "compare_pause":
+                cmp.pause()
+            elif kind == "compare_resume":
+                cmp.resume()
             elif kind == "export":
                 jpath, cpath = cmp.export(RESULTS, meta)
                 self._json({"json": str(jpath.relative_to(ROOT)), "csv": str(cpath.relative_to(ROOT))})

@@ -100,6 +100,30 @@ class CompareTests(unittest.TestCase):
             cmp.feed(packet(w={"dropped": d}))
         self.assertEqual(cmp.rows()[0]["dropped"], 6)
 
+    def test_pause_and_separate_runs(self):
+        # Every (re)entry into a scenario skips 1 + SETTLE_WINDOWS packets.
+        # Drops are counted only between two filed packets of the same run.
+        cmp = Comparison()
+        for _ in range(1 + SETTLE_WINDOWS + 2):              # run A1: 2 windows filed
+            cmp.feed(packet(w={"dropped": 0}))
+        cmp.pause()
+        for d in (500, 900):                                   # paused: nothing filed
+            cmp.feed(packet(load="mix x8 @15", w={"dropped": d, "count": 4, "missed": 4}))
+        cmp.resume()
+        for d in (900, 900, 900, 910, 915):                    # run B: windows at 910, 915
+            cmp.feed(packet(load="mix x8 @15", w={"dropped": d}))
+        cmp.pause()
+        cmp.resume()
+        for d in (1000, 1000, 1000, 1003):                     # run A2: one window at 1003
+            cmp.feed(packet(w={"dropped": d}))
+        rows = {r["load"]: r for r in cmp.rows()}
+        a, b = rows["off"], rows["mix x8 @15"]
+        self.assertEqual(a["samples"], 4 * 3)
+        self.assertEqual(a["dropped"], 0)                      # drops between runs are not A's
+        self.assertEqual(b["samples"], 4 * 2)
+        self.assertEqual(b["missed"], 0)
+        self.assertEqual(b["dropped"], 915 - 910)
+
     def test_mock_never_mixes_with_target(self):
         cmp = Comparison()
         self.feed_n(cmp, 6)

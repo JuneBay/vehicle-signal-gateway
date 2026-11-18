@@ -36,7 +36,7 @@ if [ ! -f "$VM_DIR/output/ifs.bin" ]; then
 fi
 
 echo "== boot QEMU"
-nohup "$REPO/target/qemu/run_qemu.sh" "$VM_DIR" >/dev/null 2>&1 &
+setsid nohup "$REPO/target/qemu/run_qemu.sh" "$VM_DIR" </dev/null >/tmp/vsgw-qemu.log 2>&1 &
 for _ in $(seq 1 60); do
   ssh "${SSH_OPTS[@]}" -p 2222 root@127.0.0.1 true 2>/dev/null && break
   sleep 2
@@ -48,7 +48,7 @@ echo "== deploy and start gateway"
 
 echo "== start host console"
 pkill -f "vsgw_host.console" 2>/dev/null || true
-(cd "$REPO/host" && nohup python3 -m vsgw_host.console --target 127.0.0.1 --http "$HTTP_PORT" > /tmp/vsgw-console.log 2>&1 &)
+(cd "$REPO/host" && setsid nohup python3 -m vsgw_host.console --target 127.0.0.1 --http "$HTTP_PORT" </dev/null > /tmp/vsgw-console.log 2>&1 &)
 sleep 2
 echo "dashboard:     http://127.0.0.1:$HTTP_PORT/"
 echo "public view:   http://127.0.0.1:$HTTP_PORT/?view=public"
