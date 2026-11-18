@@ -1,0 +1,178 @@
+<!-- DRAFT 2026-11-19. Items marked TODO need a run on QNX 8.0 before submission. -->
+# Vehicle Signal Gateway for QNX 8.0
+
+*(working title)*
+
+A mixed-criticality signal gateway for a software-defined vehicle, running on QNX 8.0.
+It takes CAN-style frames, decodes them into signals and hands them to subscriber
+processes in priority order: brakes and steering first, dashboard second, infotainment last.
+It then measures whether the safety signals still meet their deadlines when the CPU is
+loaded and the infotainment domain floods the bus.
+
+The same scenario can be switched live between **per-class priorities** (the QNX way)
+and **one flat priority for everything**, so the difference that a real-time OS makes
+shows up as numbers on the same screen.
+
+> Category: **Automotive & Mobility** · Target: **QNX SDP 8.0 on QEMU (x86_64)** · Host: Windows or Linux
+
+## Why this needs a real-time OS
+
+A modern vehicle computer runs brake control and media playback side by side. When the
+less important side gets busy, the important side must not get late. A 1 ms brake-signal
+budget doesn't care how many album-art updates are queued.
+
+This gateway puts that in measurable form:
+
+| Class   | Example signals              | Priority | Deadline |
+|---------|------------------------------|---------:|---------:|
+| SAFETY  | brake pedal, steering angle  | 60       | 1 ms     |
+| CONTROL | wheel speeds, engine rpm     | 40       | 5 ms     |
+| COMFORT | climate, infotainment        | 12       | 50 ms    |
+
+Priorities and deadlines come from [`spec/vehicle.json`](spec/vehicle.json), the single
+source for message ids, signal layout and classes. The signal catalogue is synthetic and
+doesn't describe any real vehicle.
+
+## Architecture
+
+```
+ Host (Windows/Linux)                         QNX 8.0 target (QEMU)
+ ------------------------------               ------------------------------------------------
+ drive simulator / candump replay --UDP-->    vsgw-gateway
+                                              ingest thread (prio 62, ClockCycles stamp)
+                                                |  decode + criticality-ordered fan-out
+                                                v
+                                              per-subscriber queues -- pulse --> vsgw-sub brake_ecu    (60)
+                                              /dev/vsgw/sub  (resource manager)  vsgw-sub dashboard    (40)
+                                              /dev/vsgw/stats (cat-able text)    vsgw-sub infotainment (12)
+ dashboard (http://127.0.0.1:8080) <--UDP--   telemetry (every 250 ms)
+ commands: mode / load / kill   ----UDP-->    control thread --> spawns vsgw-load (CPU/memory stress)
+```
+
+1. **Host side (Python, standard library only).** A drive-cycle simulator, or a replayer
+   for `candump -l` logs, streams frames over UDP. The console serves a live dashboard.
+2. **`vsgw-gateway` (C).** Receives frames, timestamps them with `ClockCycles()`, decodes
+   signals and queues them per subscriber. In priority mode, SAFETY frames in a batch are
+   fanned out before CONTROL and COMFORT.
+3. **`vsgw-sub` (C).** Stands in for an ECU or an application. It subscribes through
+   `/dev/vsgw/sub`, waits for pulses, drains samples with `read()` and measures latency
+   from ingest to handling. It adds simulated per-sample work and reports a latency
+   histogram every 250 ms.
+4. **`vsgw-load` (C).** Integer, floating-point and memory stress threads at a chosen priority.
+
+## QNX-specific technology used
+
+| What | Where |
+|------|-------|
+| Resource manager for `/dev/vsgw/sub` and `/dev/vsgw/stats` (`resmgr_attach`, `iofunc_*`, `dispatch_*`) | [`target/gateway/gateway.c`](target/gateway/gateway.c) `main()`, `io_read()`, `io_devctl()`, `io_close_ocb()` |
+| Custom `devctl()` commands for subscribe / report / re-arm (`__DIOTF`, `__DIOT`) | [`common/vsgw_qnx.h`](common/vsgw_qnx.h), `io_devctl()` |
+| Pulses as "data ready" events: client `SIGEV_PULSE_INIT` + `MsgRegisterEvent()`, server `MsgDeliverEvent()` | [`target/sub/subscriber.c`](target/sub/subscriber.c) `arm_event()`, gateway `notify_ready()` |
+| Message-passing priority inheritance: a subscriber's `read()` is served at that subscriber's priority | gateway `io_read()` |
+| Priority-inheriting mutex protecting the queues (`PTHREAD_PRIO_INHERIT`) | gateway `main()` |
+| `SCHED_FIFO` / `SCHED_RR` priorities per criticality class, changed live | gateway `set_self_priority()`, `set_mode()`; subscriber `set_priority()` |
+| `ClockCycles()` and `SYSPAGE_ENTRY(qtime)->cycles_per_sec` for latency | gateway `ingest_thread()`, subscriber `cycles_to_us()` |
+| Private channel, side-channel connection, `MsgReceivePulse()` and a pulse-driven POSIX timer | subscriber `main()` |
+| `posix_spawn()` of the load generator at a chosen priority | gateway `load_start()` |
+
+## Build and run
+
+### Requirements
+
+1. QNX Software Development Platform **8.0**, from the free non-commercial QNX Everywhere programme.
+2. Target: the QNX 8.0 QEMU image (`com.qnx.qnx800.quickstart.qemu`) on Ubuntu 22.04 or 24.04.
+   On Windows, Ubuntu under WSL2 can host it.
+   <!-- TODO: confirm the exact image name, boot command and that it runs under WSL2. -->
+3. Toolchain: `qcc` from SDP 8.0 (variant `gcc_ntox86_64`; `gcc_ntoaarch64le` for a Raspberry Pi 4/5).
+4. Host: Python 3.10 or newer. No third-party packages.
+
+### 1. Build the target programs
+
+```sh
+source ~/qnx800/qnxsdp-env.sh
+cd target
+make                    # x86_64 for QEMU
+# make ARCH=aarch64le   # Raspberry Pi 4/5
+```
+
+The outputs go to `target/build/x86_64/`: `vsgw-gateway`, `vsgw-sub`, `vsgw-load` and `run_demo.sh`.
+
+### 2. Start the QNX target and copy the programs
+
+<!-- TODO: replace with the commands actually used. Plan: QEMU user-mode networking with
+     UDP forwards hostfwd=udp::29500-:29500 and hostfwd=udp::29502-:29502; the target
+     reaches the host at 10.0.2.2 for telemetry on udp/29501. -->
+
+Copy `target/build/x86_64/` to the target (for example `/tmp/vsgw`). Then, as root:
+
+```sh
+cd /tmp/vsgw
+./run_demo.sh           # add -f to start in flat-priority mode
+cat /dev/vsgw/stats     # plain-text statistics at any time
+```
+
+### 3. Start the host console
+
+```sh
+cd host
+python -m vsgw_host.console --target <target-ip>
+# or replay a recorded bus log:
+python -m vsgw_host.console --target <target-ip> --replay drive.log --loop
+```
+
+Open http://127.0.0.1:8080/. The buttons switch the scheduling mode, start CPU load,
+flood the comfort class and kill the infotainment subscriber. The **Scenario comparison**
+table groups every 250 ms window by mode, load and flood level. **Save results** writes
+JSON and CSV to `results/`.
+
+UDP ports: frames 29500 (host to target), telemetry 29501 (target to host), commands 29502 (host to target).
+
+### Without a target (development only)
+
+```sh
+python tools/dev_mock_target.py
+python -m vsgw_host.console --target 127.0.0.1      # run from host/
+```
+
+The mock produces invented latencies so the dashboard can be developed without QEMU.
+Its telemetry is tagged: the dashboard shows a red **MOCK DATA** banner, and saved files
+get a `MOCK-` prefix.
+
+## Tests
+
+| Command | What it checks |
+|---------|----------------|
+| `tests/run_tests_msvc.bat` (Windows) or `tests/run_tests.sh` (Linux) | C unit tests for the wire format, signal packing, catalogue index and histogram, plus a mutation test for malformed datagrams |
+| same scripts, `test_vectors` | 492 frames encoded by the Python host are decoded and re-encoded by the target C code; values and bytes must match |
+| `python -m unittest discover -s tests -p "test_*.py"` | host wire format, simulator message rates, histogram mirror, scenario comparison, candump parser and replay timing, and that generated files are up to date |
+
+Generated files: `common/catalogue_gen.c` (`python tools/gen_catalogue.py`) and
+`tests/vectors/frames.txt` (`python tools/make_vectors.py`).
+
+## Results
+
+<!-- TODO: fill from a saved results/run-*.json taken on the QNX target. No numbers
+     are claimed until then. -->
+
+| Scenario | Subscriber | Mode | p99 | max | deadline misses |
+|----------|------------|------|----:|----:|----------------:|
+| 8-thread load, comfort flood x50 | brake_ecu | per-class priority | TODO | TODO | TODO |
+| 8-thread load, comfort flood x50 | brake_ecu | flat | TODO | TODO | TODO |
+
+**Measurement note.** On QEMU, latencies include jitter from the host operating system and
+the emulator. The numbers compare the two scheduling modes on the same setup. They are not
+a statement about QNX on real hardware.
+
+## Repository layout
+
+```
+spec/vehicle.json        signal catalogue, classes, priorities, deadlines
+common/                  portable C: wire format, decoding, histogram (+ QNX devctl interface)
+target/                  QNX programs: gateway, subscriber, load generator, Makefile
+host/vsgw_host/          simulator, candump replay, console, dashboard
+tools/                   code and test-vector generators, development mock target
+tests/                   C and Python tests
+```
+
+## License
+
+<!-- TODO: license to be chosen before publishing (MIT or Apache-2.0), with a LICENSE file. -->
