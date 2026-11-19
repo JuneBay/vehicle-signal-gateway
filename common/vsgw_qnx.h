@@ -13,6 +13,7 @@
 
 #define VSGW_PATH_SUB    "/dev/vsgw/sub"
 #define VSGW_PATH_STATS  "/dev/vsgw/stats"
+#define VSGW_PATH_STATUS "/dev/vsgw/status"   /* plain text, no figures */
 
 #define VSGW_NAME_MAX 24
 

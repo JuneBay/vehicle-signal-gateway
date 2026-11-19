@@ -5,6 +5,7 @@
  *                                     |
  *                     /dev/vsgw/sub   (resource manager: subscribe/read/report)
  *                     /dev/vsgw/stats (resource manager: plain-text stats)
+ *                     /dev/vsgw/status (resource manager: deadline status, no figures)
  *
  * QNX features used:
  *   - resource manager framework (iofunc/dispatch) for /dev/vsgw/sub and stats
@@ -82,6 +83,7 @@ typedef struct subscriber {
     vsgw_hist        window;       /* last REPORT window */
     vsgw_hist        since_tx;     /* REPORT windows merged since last telemetry */
     uint32_t         reports;      /* REPORT messages received */
+    uint64_t         last_report;  /* ClockCycles() at the last REPORT */
     uint32_t         work_us;
 } subscriber;
 
@@ -107,7 +109,7 @@ static pid_t g_load_pid = -1;
 static char  g_load_desc[64] = "off";
 static char  g_self_dir[256] = ".";
 
-static iofunc_attr_t g_attr_sub, g_attr_stats;
+static iofunc_attr_t g_attr_sub, g_attr_stats, g_attr_status;
 
 static void logf_(const char *fmt, ...)
 {
@@ -404,6 +406,36 @@ static int format_stats(char *out, size_t cap)
     return n < (int)cap ? n : (int)cap - 1;
 }
 
+/* Deadline status for people, without any figures: per subscriber, whether
+ * the last 250 ms report window met every deadline. A subscriber that has
+ * not reported for a second (for example one starved of CPU) shows as
+ * "not reporting" rather than keeping its last answer. */
+static const char *window_status(const subscriber *s, uint64_t now)
+{
+    if (s->reports == 0 || now - s->last_report > g_cps) return "not reporting";
+    if (s->window.count == 0) return "no samples";
+    return s->window.missed ? "deadline missed" : "deadlines met";
+}
+
+static int format_status(char *out, size_t cap)
+{
+    int n = 0;
+    uint64_t now = ClockCycles();
+    pthread_mutex_lock(&g_lock);
+    n += snprintf(out + n, cap - (size_t)n, "mode %s  load %s\n%-16s %-8s %4s  %s\n",
+                  g_mode == VSGW_MODE_FLAT ? "flat" : "priority", g_load_desc,
+                  "subscriber", "class", "prio", "last window");
+    for (int i = 0; i < MAX_SUBS && (size_t)n < cap; ++i) {
+        const subscriber *s = &g_subs[i];
+        if (!s->in_use) continue;
+        n += snprintf(out + n, cap - (size_t)n, "%-16s %-8s %4d  %s\n",
+                      s->name, g_cat->classes[s->cls].name, class_priority(s->cls),
+                      window_status(s, now));
+    }
+    pthread_mutex_unlock(&g_lock);
+    return n < (int)cap ? n : (int)cap - 1;
+}
+
 /* The w_* fields and buckets cover every REPORT window received since the
  * previous telemetry packet (since_tx), which is then cleared. Subscriber
  * reports and telemetry both run every 250 ms but are not synchronised, so
@@ -477,9 +509,10 @@ static int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
 
     size_t want = msg->i.nbytes;
 
-    if (ocb->attr == &g_attr_stats) {
-        static char text[4096];
-        int len = format_stats(text, sizeof text);
+    if (ocb->attr == &g_attr_stats || ocb->attr == &g_attr_status) {
+        static __thread char text[4096];
+        int len = ocb->attr == &g_attr_stats ? format_stats(text, sizeof text)
+                                             : format_status(text, sizeof text);
         off_t off = ocb->offset;
         size_t avail = off < len ? (size_t)(len - off) : 0;
         size_t n = avail < want ? avail : want;
@@ -561,6 +594,7 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         s->window  = m->in.window;
         s->work_us = m->in.work_us;
         s->reports++;
+        s->last_report = ClockCycles();
         vsgw_hist_merge(&s->total, &m->in.window);
         vsgw_hist_merge(&s->since_tx, &m->in.window);
         fill_policy(&m->out, s);
@@ -656,16 +690,19 @@ int main(int argc, char **argv)
 
     iofunc_attr_init(&g_attr_sub, S_IFCHR | 0666, NULL, NULL);
     iofunc_attr_init(&g_attr_stats, S_IFCHR | 0444, NULL, NULL);
+    iofunc_attr_init(&g_attr_status, S_IFCHR | 0444, NULL, NULL);
 
     if (resmgr_attach(dpp, &rattr, VSGW_PATH_SUB, _FTYPE_ANY, 0,
                       &g_connect_funcs, &g_io_funcs, &g_attr_sub) == -1 ||
         resmgr_attach(dpp, &rattr, VSGW_PATH_STATS, _FTYPE_ANY, 0,
-                      &g_connect_funcs, &g_io_funcs, &g_attr_stats) == -1) {
+                      &g_connect_funcs, &g_io_funcs, &g_attr_stats) == -1 ||
+        resmgr_attach(dpp, &rattr, VSGW_PATH_STATUS, _FTYPE_ANY, 0,
+                      &g_connect_funcs, &g_io_funcs, &g_attr_status) == -1) {
         logf_("resmgr_attach: %s (are you root?)", strerror(errno));
         return 1;
     }
-    logf_("%s and %s ready, %d messages / %d signals in catalogue, %llu cycles/s",
-          VSGW_PATH_SUB, VSGW_PATH_STATS, g_cat->message_count, g_cat->signal_count,
+    logf_("%s, %s and %s ready, %d messages / %d signals in catalogue, %llu cycles/s",
+          VSGW_PATH_SUB, VSGW_PATH_STATS, VSGW_PATH_STATUS, g_cat->message_count, g_cat->signal_count,
           (unsigned long long)g_cps);
 
     pthread_t th;
