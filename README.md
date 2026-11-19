@@ -34,6 +34,8 @@ doesn't describe any real vehicle.
 
 ## Architecture
 
+![Architecture: host simulator and dashboard, QNX 8.0 target with io-sock, the gateway's threads and resource manager, and three subscribers woken by pulses](docs/architecture.svg)
+
 ```
  Host (Windows/Linux)                         QNX 8.0 target (QEMU)
  ------------------------------               ------------------------------------------------
