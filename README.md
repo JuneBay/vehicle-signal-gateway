@@ -1,4 +1,4 @@
-<!-- DRAFT 2026-11-19. Built and run on QNX 8.0 (QEMU). Remaining TODO: licence, public name. -->
+<!-- DRAFT 2026-11-19. Built and run on QNX 8.0 (QEMU). -->
 # Vehicle Signal Gateway for QNX 8.0
 
 *(working title)*
@@ -230,4 +230,6 @@ tests/                   C and Python tests
 
 ## License
 
-<!-- TODO: license to be chosen before publishing (MIT or Apache-2.0), with a LICENSE file. -->
+MIT, see [LICENSE](LICENSE). This covers the code in this repository only.
+QNX SDP, QNX images and QNX tools are not included and are not covered by it;
+they come with QNX's own licence.
