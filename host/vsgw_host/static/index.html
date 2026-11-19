@@ -7,7 +7,7 @@
 <style>
   :root {
     --bg: #0f1216; --panel: #171b21; --line: #262c35; --text: #e6e9ee; --muted: #8a93a1;
-    --safety: #ff5d5d; --control: #f5b942; --comfort: #4fb3ff; --ok: #46c37b; --bad: #ff5d5d;
+    --safety: #ff5d5d; --control: #f5b942; --comfort: #4fb3ff; --ok: #46c37b; --few: #f0a63a; --bad: #ff5d5d;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -65,10 +65,10 @@
   body.public .verdict { display: block; font-size: 22px; font-weight: 700; margin: 6px 0 10px; }
   body.public .strip { display: flex; gap: 2px; height: 22px; }
   body.public .public-note { display: block; color: var(--muted); font-size: 12px; }
-  .verdict.ok { color: var(--ok); } .verdict.bad { color: var(--bad); } .verdict.idle { color: var(--muted); }
+  .verdict.ok { color: var(--ok); } .verdict.few { color: var(--few); } .verdict.bad { color: var(--bad); } .verdict.idle { color: var(--muted); }
   .strip i { flex: 1; border-radius: 2px; background: #2a3038; }
-  .strip i.ok { background: #2f7d52; } .strip i.bad { background: #c94444; }
-  td.ok { color: var(--ok); font-weight: 600; } td.idle { color: var(--muted); }
+  .strip i.ok { background: #2f7d52; } .strip i.few { background: #c98a2e; } .strip i.bad { background: #c94444; }
+  td.ok { color: var(--ok); font-weight: 600; } td.few { color: var(--few); font-weight: 600; } td.idle { color: var(--muted); }
   @media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -116,7 +116,7 @@
     </div>
     <div class="note" id="cmp-saved"></div>
   </section>
-  <div class="public-note">The gateway's own two settings on the same QNX 8.0 target under the same load. Measured on QEMU. Not a benchmark of any operating system.</div>
+  <div class="public-note">The gateway's own two settings on the same QNX 8.0 target under the same load. Measured on QEMU. Not a benchmark of any operating system.<br>Each bar is a quarter second. Green: no signal late. Amber: a few signals late (fewer than 1 in 10). Red: 1 in 10 or more late. Grey: nothing delivered.</div>
 </main>
 <script>
 const PUBLIC = new URLSearchParams(location.search).get('view') === 'public';
@@ -163,7 +163,7 @@ function card(s) {
   const st = state(s.w_count, s.w_missed);
   const v = el.querySelector('.verdict');
   v.className = 'verdict ' + st;
-  v.textContent = st === 'ok' ? 'Deadlines met' : st === 'bad' ? 'Deadline missed' : 'No samples delivered';
+  v.textContent = VERDICT[st];
   el.querySelector('.strip').innerHTML = (history[s.name] || []).map(p => `<i class="${p.st}"></i>`).join('');
   el.querySelector('[data-k=p99]').textContent = us(s.w_p99);
   el.querySelector('[data-k=max]').textContent = us(s.w_max);
@@ -173,7 +173,13 @@ function card(s) {
   draw(el.querySelector('canvas'), history[s.name], s.deadline_us, COLORS[s.cls]);
 }
 
-function state(count, missed) { return count > 0 ? (missed > 0 ? 'bad' : 'ok') : 'idle'; }
+// Same levels as /dev/vsgw/status on the target (gateway.c window_status).
+function state(count, missed) {
+  if (!(count > 0)) return 'idle';
+  if (!(missed > 0)) return 'ok';
+  return missed * 10 < count ? 'few' : 'bad';
+}
+const VERDICT = { ok: 'Deadlines met', few: 'A few signals late', bad: 'Deadlines missed', idle: 'No samples delivered' };
 
 function draw(cv, pts, deadline, color) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
@@ -213,7 +219,7 @@ async function refreshCompare() {
     if (g !== group) { group = g; html += `<tr class="group"><td colspan="${NCOL}">${esc(g)}</td></tr>`; }
     if (PUBLIC) {
       const st = state(r.samples, r.missed);
-      const txt = st === 'ok' ? 'All deadlines met' : st === 'bad' ? 'Deadlines missed' : 'No samples delivered';
+      const txt = st === 'ok' ? 'All deadlines met' : VERDICT[st];
       html += `<tr><td><span class="dot" style="background:${COLORS[r.cls] || '#888'}"></span>${esc(r.subscriber)}</td>
         <td>${esc(r.mode)}</td><td>${r.prio}</td><td>${us(r.deadline_us)}</td><td class="${st}">${txt}</td></tr>`;
       return;
@@ -255,7 +261,14 @@ es.onmessage = ev => {
     card(s);
   });
   const live = new Set((t.subs || []).map(s => 'card-' + s.name));
-  document.querySelectorAll('.card').forEach(c => { c.style.opacity = live.has(c.id) ? 1 : .35; });
+  document.querySelectorAll('.card').forEach(c => {
+    const on = live.has(c.id);
+    c.style.opacity = on ? 1 : .35;
+    if (!on) {                       // the gateway dropped it (process ended)
+      const v = c.querySelector('.verdict');
+      v.className = 'verdict idle'; v.textContent = 'Process ended, dropped by the gateway';
+    }
+  });
 };
 </script>
 </body>

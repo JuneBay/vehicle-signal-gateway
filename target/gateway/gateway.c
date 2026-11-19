@@ -406,15 +406,18 @@ static int format_stats(char *out, size_t cap)
     return n < (int)cap ? n : (int)cap - 1;
 }
 
-/* Deadline status for people, without any figures: per subscriber, whether
- * the last 250 ms report window met every deadline. A subscriber that has
- * not reported for a second (for example one starved of CPU) shows as
- * "not reporting" rather than keeping its last answer. */
+/* Deadline status for people, without any figures: per subscriber, how the
+ * last 250 ms report window went. "a few signals late" means fewer than one
+ * in ten samples missed its deadline; the host dashboard's public view uses
+ * the same levels. A subscriber that has not reported for a second (for
+ * example one starved of CPU) shows as "not reporting" rather than keeping
+ * its last answer. */
 static const char *window_status(const subscriber *s, uint64_t now)
 {
     if (s->reports == 0 || now - s->last_report > g_cps) return "not reporting";
     if (s->window.count == 0) return "no samples";
-    return s->window.missed ? "deadline missed" : "deadlines met";
+    if (s->window.missed == 0) return "deadlines met";
+    return s->window.missed * 10 < s->window.count ? "a few signals late" : "deadlines missed";
 }
 
 static int format_status(char *out, size_t cap)
@@ -425,9 +428,9 @@ static int format_status(char *out, size_t cap)
     n += snprintf(out + n, cap - (size_t)n, "mode %s  load %s\n%-16s %-8s %4s  %s\n",
                   g_mode == VSGW_MODE_FLAT ? "flat" : "priority", g_load_desc,
                   "subscriber", "class", "prio", "last window");
-    for (int i = 0; i < MAX_SUBS && (size_t)n < cap; ++i) {
-        const subscriber *s = &g_subs[i];
-        if (!s->in_use) continue;
+    for (int k = 0; k < VSGW_CLASS_COUNT * MAX_SUBS && (size_t)n < cap; ++k) {
+        const subscriber *s = &g_subs[k % MAX_SUBS];     /* by class, then slot */
+        if (!s->in_use || s->cls != k / MAX_SUBS) continue;
         n += snprintf(out + n, cap - (size_t)n, "%-16s %-8s %4d  %s\n",
                       s->name, g_cat->classes[s->cls].name, class_priority(s->cls),
                       window_status(s, now));
