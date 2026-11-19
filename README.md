@@ -1,8 +1,6 @@
 <!-- DRAFT 2026-11-19. Built and run on QNX 8.0 (QEMU). -->
 # Vehicle Signal Gateway for QNX 8.0
 
-*(working title)*
-
 A mixed-criticality signal gateway for a software-defined vehicle, running on QNX 8.0.
 It takes CAN-style frames, decodes them into signals and hands them to subscriber
 processes in priority order: brakes and steering first, dashboard second, infotainment last.
@@ -45,7 +43,8 @@ doesn't describe any real vehicle.
                                                 v
                                               per-subscriber queues -- pulse --> vsgw-sub brake_ecu    (60)
                                               /dev/vsgw/sub  (resource manager)  vsgw-sub dashboard    (40)
-                                              /dev/vsgw/stats (cat-able text)    vsgw-sub infotainment (12)
+                                              /dev/vsgw/stats  (text, figures)   vsgw-sub infotainment (12)
+                                              /dev/vsgw/status (text, met/late)
  dashboard (http://127.0.0.1:8080) <--UDP--   telemetry (every 250 ms)
  commands: mode / load / kill   ----UDP-->    control thread --> spawns vsgw-load (CPU/memory stress)
 ```
@@ -60,6 +59,46 @@ doesn't describe any real vehicle.
    from ingest to handling. It adds simulated per-sample work and reports a latency
    histogram every 250 ms.
 4. **`vsgw-load` (C).** Integer, floating-point and memory stress threads at a chosen priority.
+
+## How the design uses QNX
+
+The gateway is built from QNX's own building blocks rather than from a generic socket server.
+Each one does a specific job:
+
+1. **A resource manager is the interface.** The gateway registers `/dev/vsgw/sub`,
+   `/dev/vsgw/stats` and `/dev/vsgw/status` in the QNX path namespace. A subscriber is any
+   process that calls `open()`, `devctl()` and `read()` on it; no client library is needed.
+   The two text nodes can be read with `cat` or any other QNX tool.
+2. **Pulses wake subscribers without blocking the gateway.** A subscriber builds a pulse event
+   at its own class priority and registers it with `MsgRegisterEvent()`. The gateway keeps
+   only the registered event and fires it with `MsgDeliverEvent()` when samples are queued.
+   The gateway never waits on a slow subscriber, and it can deliver only the event the
+   subscriber registered.
+3. **Message passing carries the priority.** A subscriber's `read()` is a QNX message to the
+   gateway. The receiving dispatch thread runs at the sender's priority, so the brake
+   subscriber's read is served at 60 even while a comfort read is in progress. The queues are
+   protected by a priority-inheriting mutex, so a low-priority holder is raised instead of
+   blocking the brake path.
+4. **Process lifetime comes for free.** When a subscriber process ends, for any reason, QNX
+   closes its connection and the gateway's `io_close_ocb()` drops it from the table. The demo's
+   "Kill infotainment" button shows this.
+5. **Everything is a scheduled thread, including the network stack.** In the QNX microkernel
+   design io-sock is an ordinary process with a priority. The priority layout below had to
+   fit around it (see the lesson under the table).
+
+| QNX feature | Where |
+|-------------|-------|
+| Resource manager for `/dev/vsgw/sub`, `/dev/vsgw/stats`, `/dev/vsgw/status` (`resmgr_attach`, `iofunc_*`, `dispatch_*`, 4 dispatch threads) | [`target/gateway/gateway.c`](target/gateway/gateway.c) `main()`, `io_read()`, `io_devctl()`, `io_close_ocb()`, `dispatch_worker()` |
+| Custom `devctl()` commands for subscribe / report / re-arm (`__DIOTF`, `__DIOT`) | [`common/vsgw_qnx.h`](common/vsgw_qnx.h), gateway `io_devctl()`, subscriber `main()` |
+| Pulses as "data ready" events: client `SIGEV_PULSE_INIT` + `MsgRegisterEvent()`, server `MsgDeliverEvent()` | [`target/sub/subscriber.c`](target/sub/subscriber.c) `arm_event()`, gateway `notify_ready()` |
+| Message-passing priority inheritance: a subscriber's `read()` is served at that subscriber's priority | gateway `io_read()` |
+| Priority-inheriting mutex protecting the queues (`PTHREAD_PRIO_INHERIT`) | gateway `main()` |
+| `SCHED_FIFO` / `SCHED_RR` priorities per criticality class, changed live through `devctl` replies | gateway `set_self_priority()`, `set_mode()`, `fill_policy()`; subscriber `set_priority()` |
+| Criticality-ordered fan-out: in priority mode, SAFETY frames in a batch go out before CONTROL and COMFORT | gateway `ingest_thread()` |
+| `ClockCycles()` and `SYSPAGE_ENTRY(qtime)->cycles_per_sec` for ingest-to-handling time | gateway `ingest_thread()`, subscriber `cycles_to_us()` |
+| Private channel, side-channel connection, `MsgReceivePulse()` and a pulse-driven POSIX timer | subscriber `main()` |
+| `posix_spawn()` of the load generator at a chosen priority | gateway `load_start()` |
+| QNX 8.0 image built with `mkqnximage`, programs built with `qcc` | [`target/Makefile`](target/Makefile), [`scripts/demo_up.sh`](scripts/demo_up.sh) |
 
 ## Priority layout
 
@@ -81,20 +120,6 @@ command to stop the load could not get in either. A receive path is only as fast
 network stack below it: any background work has to stay under io-sock, and anything that must
 stay reachable has to sit above the background work. The load generator also stops itself
 after 300 seconds (`vsgw-load -d`), so a lost command can't leave the target stuck.
-
-## QNX-specific technology used
-
-| What | Where |
-|------|-------|
-| Resource manager for `/dev/vsgw/sub` and `/dev/vsgw/stats` (`resmgr_attach`, `iofunc_*`, `dispatch_*`) | [`target/gateway/gateway.c`](target/gateway/gateway.c) `main()`, `io_read()`, `io_devctl()`, `io_close_ocb()` |
-| Custom `devctl()` commands for subscribe / report / re-arm (`__DIOTF`, `__DIOT`) | [`common/vsgw_qnx.h`](common/vsgw_qnx.h), `io_devctl()` |
-| Pulses as "data ready" events: client `SIGEV_PULSE_INIT` + `MsgRegisterEvent()`, server `MsgDeliverEvent()` | [`target/sub/subscriber.c`](target/sub/subscriber.c) `arm_event()`, gateway `notify_ready()` |
-| Message-passing priority inheritance: a subscriber's `read()` is served at that subscriber's priority | gateway `io_read()` |
-| Priority-inheriting mutex protecting the queues (`PTHREAD_PRIO_INHERIT`) | gateway `main()` |
-| `SCHED_FIFO` / `SCHED_RR` priorities per criticality class, changed live | gateway `set_self_priority()`, `set_mode()`; subscriber `set_priority()` |
-| `ClockCycles()` and `SYSPAGE_ENTRY(qtime)->cycles_per_sec` for latency | gateway `ingest_thread()`, subscriber `cycles_to_us()` |
-| Private channel, side-channel connection, `MsgReceivePulse()` and a pulse-driven POSIX timer | subscriber `main()` |
-| `posix_spawn()` of the load generator at a chosen priority | gateway `load_start()` |
 
 ## Build and run
 
@@ -151,7 +176,8 @@ Copy the programs to the target and start the gateway and its three subscribers:
 
 ```sh
 cd target && qemu/deploy.sh          # copies build/x86_64 to /data/vsgw and runs run_demo.sh
-ssh -p 2222 root@127.0.0.1 cat /dev/vsgw/stats
+ssh -p 2222 root@127.0.0.1 cat /dev/vsgw/status   # per subscriber: met / a few late / missed
+ssh -p 2222 root@127.0.0.1 cat /dev/vsgw/stats    # the same with counters and latency figures
 ```
 
 On the target, `./run_demo.sh -f` starts in flat-priority mode instead.
@@ -166,7 +192,9 @@ python -m vsgw_host.console --target 127.0.0.1 --replay drive.log --loop
 ```
 
 Open http://127.0.0.1:8080/ (or http://127.0.0.1:8080/?view=public, which shows only
-whether deadlines were met, without figures). The buttons switch the scheduling mode, start CPU load,
+deadline levels, without figures: green = no signal late in that 250 ms window, amber = fewer
+than 1 in 10 late, red = 1 in 10 or more late, grey = nothing delivered; `/dev/vsgw/status`
+uses the same levels). The buttons switch the scheduling mode, start CPU load,
 flood the comfort class and kill the infotainment subscriber. The **Scenario comparison**
 table groups every 250 ms window by mode, load and flood level. **Save results** writes
 JSON and CSV to `results/`.
@@ -197,19 +225,20 @@ Generated files: `common/catalogue_gen.c` (`python tools/gen_catalogue.py`) and
 
 ## Gateway behaviour
 
-<!-- TODO (on hold): whether any measured numbers may be published here is undecided.
-     The QNX non-commercial licence (section 4.6(i)) forbids publishing results of a
-     performance or functional evaluation of QNX software without BlackBerry's written
-     approval. Until that is settled, keep this section to what the gateway does, with no
-     latency figures and no comparison against any other operating system. -->
+<!-- No measured figures are published in this repository: the QNX non-commercial licence
+     (section 4.6(i)) needs BlackBerry's written approval for publishing evaluation results. -->
 
-The dashboard and `cat /dev/vsgw/stats` let you run the gateway in either configuration
-under the same load and see each subscriber's deadline-miss counter. This project is a
-gateway application and its test harness. It is not a benchmark of QNX or of any other
-operating system.
+The dashboard's public view and `cat /dev/vsgw/status` let you run the gateway in either
+configuration under the same load and see, per subscriber, whether its signals were on time.
+This project is a gateway application and its test harness. It is not a benchmark of QNX or
+of any other operating system.
 
-**Measurement note.** On QEMU, latencies include jitter from the host operating system and
-the emulator.
+1. **Latency on QEMU** includes jitter from the host operating system and the emulator.
+2. **Under load, low-priority work waits, including QNX's own ssh server** (default priority
+   10). Run terminal commands on the target before starting the load, or after it stops.
+3. **A killed subscriber is dropped only once its process can be torn down.** With the load
+   running, the infotainment process (priority 12) gets no CPU, and "Kill infotainment"
+   completes when the load stops.
 
 ## What's not in this repository
 
