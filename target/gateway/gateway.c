@@ -39,6 +39,7 @@ struct _iofunc_ocb;
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
@@ -105,6 +106,9 @@ static struct sockaddr_in g_host;
 static int                g_host_known;
 
 /* load generator child */
+/* g_load_lock guards g_load_pid and g_load_desc: the control thread starts
+ * and stops the load, the telemetry thread reaps it when it exits by itself. */
+static pthread_mutex_t g_load_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_load_pid = -1;
 static char  g_load_desc[64] = "off";
 static char  g_self_dir[256] = ".";
@@ -271,13 +275,46 @@ static void *ingest_thread(void *arg)
 /* ------------------------------------------------------------------ */
 /* Load generator control                                              */
 /* ------------------------------------------------------------------ */
-static void load_stop(void)
+/* Caller holds g_load_lock. Waits for the child so no zombie is left; the
+ * load threads stop on SIGTERM, and SIGKILL follows if they have not
+ * stopped within about two seconds. */
+static void load_stop_locked(void)
 {
     if (g_load_pid > 0) {
         kill(g_load_pid, SIGTERM);
+        int waited = 0;
+        while (waitpid(g_load_pid, NULL, WNOHANG) == 0) {
+            if (++waited > 40) {
+                kill(g_load_pid, SIGKILL);
+                waitpid(g_load_pid, NULL, 0);
+                break;
+            }
+            struct timespec d = { 0, 50 * 1000 * 1000 };
+            nanosleep(&d, NULL);
+        }
         g_load_pid = -1;
     }
     snprintf(g_load_desc, sizeof g_load_desc, "off");
+}
+
+static void load_stop(void)
+{
+    pthread_mutex_lock(&g_load_lock);
+    load_stop_locked();
+    pthread_mutex_unlock(&g_load_lock);
+}
+
+/* The load generator stops itself after LOAD_MAX_SECONDS. Collect it and
+ * show the load as off. Called from the telemetry thread. */
+static void load_reap(void)
+{
+    pthread_mutex_lock(&g_load_lock);
+    if (g_load_pid > 0 && waitpid(g_load_pid, NULL, WNOHANG) == g_load_pid) {
+        logf_("load ended by itself (pid %d)", (int)g_load_pid);
+        g_load_pid = -1;
+        snprintf(g_load_desc, sizeof g_load_desc, "off");
+    }
+    pthread_mutex_unlock(&g_load_lock);
 }
 
 /* threads, kind = int|float|mem|mix. Priority follows the mode: in priority
@@ -286,7 +323,8 @@ static void load_stop(void)
  * priority. The load generator exits by itself after LOAD_MAX_SECONDS. */
 static void load_start(int threads, const char *kind)
 {
-    load_stop();
+    pthread_mutex_lock(&g_load_lock);
+    load_stop_locked();
     int prio = g_mode == VSGW_MODE_FLAT ? VSGW_FLAT_PRIORITY : LOAD_PRIORITY;
     char path[300], t[16], p[16];
     snprintf(path, sizeof path, "%s/vsgw-load", g_self_dir);
@@ -295,19 +333,26 @@ static void load_start(int threads, const char *kind)
     char *argv[] = { path, "-t", t, "-p", p, "-k", (char *)kind, "-d", LOAD_MAX_SECONDS, NULL };
     pid_t pid;
     int rc = posix_spawn(&pid, path, NULL, NULL, argv, environ);
-    if (rc != 0) { logf_("spawn %s: %s", path, strerror(rc)); return; }
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_load_lock);
+        logf_("spawn %s: %s", path, strerror(rc));
+        return;
+    }
     g_load_pid = pid;
     snprintf(g_load_desc, sizeof g_load_desc, "%s x%d @%d", kind, threads, prio);
-    logf_("load started: %s (pid %d)", g_load_desc, (int)pid);
+    pthread_mutex_unlock(&g_load_lock);
+    logf_("load started: %s x%d @%d (pid %d)", kind, threads, prio, (int)pid);
 }
 
 static void set_mode(int mode)
 {
     if (mode == g_mode) return;
-    int had_load = g_load_pid > 0;
     char kind[16] = "mix";
     int threads = 0;
+    pthread_mutex_lock(&g_load_lock);
+    int had_load = g_load_pid > 0;
     if (had_load) sscanf(g_load_desc, "%15s x%d", kind, &threads);
+    pthread_mutex_unlock(&g_load_lock);
     g_mode = mode;
     g_generation++;
     logf_("mode -> %s (generation %u)", mode == VSGW_MODE_FLAT ? "flat" : "priority", g_generation);
@@ -381,14 +426,23 @@ static void *control_thread(void *arg)
 /* ------------------------------------------------------------------ */
 /* Stats (text) and telemetry (JSON over UDP)                          */
 /* ------------------------------------------------------------------ */
+static void load_desc_copy(char *dst, size_t cap)
+{
+    pthread_mutex_lock(&g_load_lock);
+    snprintf(dst, cap, "%s", g_load_desc);
+    pthread_mutex_unlock(&g_load_lock);
+}
+
 static int format_stats(char *out, size_t cap)
 {
     int n = 0;
+    char load_desc[sizeof g_load_desc];
+    load_desc_copy(load_desc, sizeof load_desc);
     pthread_mutex_lock(&g_lock);
     n += snprintf(out + n, cap - (size_t)n,
                   "mode %s  load %s  rx_frames %llu  bad %llu  unknown %llu\n"
                   "%-16s %-8s %4s %10s %8s %8s %8s %8s %8s\n",
-                  g_mode == VSGW_MODE_FLAT ? "flat" : "priority", g_load_desc,
+                  g_mode == VSGW_MODE_FLAT ? "flat" : "priority", load_desc,
                   (unsigned long long)g_rx_frames, (unsigned long long)g_rx_bad,
                   (unsigned long long)g_rx_unknown,
                   "subscriber", "class", "prio", "samples", "missed", "dropped", "p50us", "p99us", "maxus");
@@ -424,9 +478,11 @@ static int format_status(char *out, size_t cap)
 {
     int n = 0;
     uint64_t now = ClockCycles();
+    char load_desc[sizeof g_load_desc];
+    load_desc_copy(load_desc, sizeof load_desc);
     pthread_mutex_lock(&g_lock);
     n += snprintf(out + n, cap - (size_t)n, "mode %s  load %s\n%-16s %-8s %4s  %s\n",
-                  g_mode == VSGW_MODE_FLAT ? "flat" : "priority", g_load_desc,
+                  g_mode == VSGW_MODE_FLAT ? "flat" : "priority", load_desc,
                   "subscriber", "class", "prio", "last window");
     for (int k = 0; k < VSGW_CLASS_COUNT * MAX_SUBS && (size_t)n < cap; ++k) {
         const subscriber *s = &g_subs[k % MAX_SUBS];     /* by class, then slot */
@@ -444,42 +500,51 @@ static int format_status(char *out, size_t cap)
  * reports and telemetry both run every 250 ms but are not synchronised, so
  * sending only the latest window would count some windows twice and skip
  * others. w_reports lets the host see how many windows were merged. */
+/* Appends to out; on truncation the packet is dropped (returns -1). */
+#define TEL_APPEND(...) do {                                              \
+        int k_ = snprintf(out + n, cap - (size_t)n, __VA_ARGS__);         \
+        if (k_ < 0 || (size_t)k_ >= cap - (size_t)n) { n = -1; goto done; } \
+        n += k_;                                                          \
+    } while (0)
+
 static int format_telemetry(char *out, size_t cap)
 {
     int n = 0;
     struct timespec ts;
+    char load_desc[sizeof g_load_desc];
     clock_gettime(CLOCK_MONOTONIC, &ts);
+    load_desc_copy(load_desc, sizeof load_desc);
     pthread_mutex_lock(&g_lock);
-    n += snprintf(out + n, cap - (size_t)n,
-                  "{\"t\":%.3f,\"mode\":\"%s\",\"load\":\"%s\",\"rx_frames\":%llu,\"bad\":%llu,\"subs\":[",
-                  ts.tv_sec + ts.tv_nsec / 1e9, g_mode == VSGW_MODE_FLAT ? "flat" : "priority",
-                  g_load_desc, (unsigned long long)g_rx_frames, (unsigned long long)g_rx_bad);
+    TEL_APPEND("{\"t\":%.3f,\"mode\":\"%s\",\"load\":\"%s\",\"rx_frames\":%llu,\"bad\":%llu,\"subs\":[",
+               ts.tv_sec + ts.tv_nsec / 1e9, g_mode == VSGW_MODE_FLAT ? "flat" : "priority",
+               load_desc, (unsigned long long)g_rx_frames, (unsigned long long)g_rx_bad);
     int first = 1;
-    for (int i = 0; i < MAX_SUBS && (size_t)n < cap; ++i) {
+    for (int i = 0; i < MAX_SUBS; ++i) {
         subscriber *s = &g_subs[i];
         if (!s->in_use) continue;
-        n += snprintf(out + n, cap - (size_t)n,
-                      "%s{\"name\":\"%s\",\"cls\":\"%s\",\"prio\":%d,\"deadline_us\":%u,"
-                      "\"count\":%llu,\"missed\":%llu,\"dropped\":%llu,\"max_us\":%u,"
-                      "\"w_reports\":%u,\"w_count\":%llu,\"w_missed\":%llu,\"w_p50\":%u,\"w_p99\":%u,"
-                      "\"w_max\":%u,\"buckets\":[",
-                      first ? "" : ",", s->name, g_cat->classes[s->cls].name, class_priority(s->cls),
-                      g_cat->classes[s->cls].deadline_us,
-                      (unsigned long long)s->total.count, (unsigned long long)s->total.missed,
-                      (unsigned long long)s->dropped, s->total.max_us, s->reports,
-                      (unsigned long long)s->since_tx.count, (unsigned long long)s->since_tx.missed,
-                      vsgw_hist_percentile(&s->since_tx, 50), vsgw_hist_percentile(&s->since_tx, 99),
-                      s->since_tx.max_us);
-        for (int b = 0; b < VSGW_HIST_BUCKETS && (size_t)n < cap; ++b)
-            n += snprintf(out + n, cap - (size_t)n, "%s%u", b ? "," : "", s->since_tx.bucket[b]);
-        n += snprintf(out + n, cap - (size_t)n, "]}");
+        TEL_APPEND("%s{\"name\":\"%s\",\"cls\":\"%s\",\"prio\":%d,\"deadline_us\":%u,"
+                   "\"count\":%llu,\"missed\":%llu,\"dropped\":%llu,\"max_us\":%u,"
+                   "\"w_reports\":%u,\"w_count\":%llu,\"w_missed\":%llu,\"w_p50\":%u,\"w_p99\":%u,"
+                   "\"w_max\":%u,\"buckets\":[",
+                   first ? "" : ",", s->name, g_cat->classes[s->cls].name, class_priority(s->cls),
+                   g_cat->classes[s->cls].deadline_us,
+                   (unsigned long long)s->total.count, (unsigned long long)s->total.missed,
+                   (unsigned long long)s->dropped, s->total.max_us, s->reports,
+                   (unsigned long long)s->since_tx.count, (unsigned long long)s->since_tx.missed,
+                   vsgw_hist_percentile(&s->since_tx, 50), vsgw_hist_percentile(&s->since_tx, 99),
+                   s->since_tx.max_us);
+        for (int b = 0; b < VSGW_HIST_BUCKETS; ++b)
+            TEL_APPEND("%s%u", b ? "," : "", s->since_tx.bucket[b]);
+        TEL_APPEND("]}");
         vsgw_hist_reset(&s->since_tx);
         first = 0;
     }
+    TEL_APPEND("]}");
+done:
     pthread_mutex_unlock(&g_lock);
-    n += snprintf(out + n, cap - (size_t)n, "]}");
-    return n < (int)cap ? n : -1;
+    return n;
 }
+#undef TEL_APPEND
 
 static void *telemetry_thread(void *arg)
 {
@@ -491,6 +556,7 @@ static void *telemetry_thread(void *arg)
     for (;;) {
         struct timespec d = { 0, 250 * 1000 * 1000 };
         nanosleep(&d, NULL);
+        load_reap();
         if (!g_host_known || fd < 0) continue;
         int n = format_telemetry(buf, sizeof buf);
         if (n > 0) sendto(fd, buf, (size_t)n, 0, (struct sockaddr *)&g_host, sizeof g_host);
@@ -528,8 +594,8 @@ static int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
 
     /* /dev/vsgw/sub: drain as many whole samples as fit. This handler runs
      * at the reading subscriber's priority (message-passing priority
-     * inheritance), so a safety subscriber is never queued behind a comfort
-     * subscriber's read. */
+     * inheritance), so a safety subscriber's read is served at its own
+     * priority. */
     static __thread vsgw_sample out[256];
     size_t max = want / sizeof(vsgw_sample);
     if (max > 256) max = 256;

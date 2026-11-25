@@ -55,7 +55,7 @@ static void *worker(void *arg)
     uint8_t *src = NULL, *dst = NULL;
     if (g_kind == 2 || g_kind == 3) {
         src = malloc(n); dst = malloc(n);
-        if (!src || !dst) return NULL;
+        if (!src || !dst) { free(src); free(dst); return NULL; }
         memset(src, (int)id, n);
     }
     unsigned round = 0;
@@ -88,7 +88,12 @@ int main(int argc, char **argv)
     if (max_seconds > 0) alarm((unsigned)max_seconds);
     signal(SIGINT, on_term);
     pthread_t th[64];
-    for (long i = 0; i < threads; ++i) pthread_create(&th[i], NULL, worker, (void *)i);
-    for (int i = 0; i < threads; ++i) pthread_join(th[i], NULL);
-    return 0;
+    int started = 0;
+    for (long i = 0; i < threads; ++i) {
+        int rc = pthread_create(&th[started], NULL, worker, (void *)i);
+        if (rc != 0) { fprintf(stderr, "vsgw-load: pthread_create: %s\n", strerror(rc)); break; }
+        ++started;
+    }
+    for (int i = 0; i < started; ++i) pthread_join(th[i], NULL);
+    return started > 0 ? 0 : 1;
 }

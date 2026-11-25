@@ -107,6 +107,9 @@ int main(int argc, char **argv)
     sub.in.class_mask = 1u << cls;
     strncpy(sub.in.name, name, VSGW_NAME_MAX - 1);
     if (arm_event(fd, coid, 10, &sub.in.event) == -1) return 1;
+    /* sub is a union: the reply overwrites the event, so keep a copy to
+     * unregister once the re-armed event is in place. */
+    struct sigevent first_event = sub.in.event;
     int rc = devctl(fd, DCMD_VSGW_SUBSCRIBE, &sub, sizeof sub, NULL);
     if (rc != EOK) { fprintf(stderr, "subscribe: %s\n", strerror(rc)); return 1; }
     vsgw_policy pol = sub.out;
@@ -118,6 +121,7 @@ int main(int argc, char **argv)
     if (arm_event(fd, coid, pol.priority, &rearm.event) == -1) return 1;
     rc = devctl(fd, DCMD_VSGW_REARM, &rearm, sizeof rearm, NULL);
     if (rc != EOK) { fprintf(stderr, "rearm: %s\n", strerror(rc)); return 1; }
+    MsgUnregisterEvent(&first_event);
     printf("vsgw-sub %s: class %d prio %d deadline %u us, work %u us/sample\n",
            name, cls, pol.priority, pol.deadline_us, work_us);
 
@@ -163,8 +167,17 @@ int main(int argc, char **argv)
             if (rep.out.generation != pol.generation) {
                 pol = rep.out;
                 set_priority(pol.priority, pol.mode == VSGW_MODE_FLAT ? SCHED_RR : SCHED_FIFO);
-                if (arm_event(fd, coid, pol.priority, &rearm.event) == 0)
-                    devctl(fd, DCMD_VSGW_REARM, &rearm, sizeof rearm, NULL);
+                /* Register the new event, hand it over, then release the
+                 * old one so registrations do not pile up. */
+                struct sigevent old_event = rearm.event;
+                if (arm_event(fd, coid, pol.priority, &rearm.event) == 0) {
+                    if (devctl(fd, DCMD_VSGW_REARM, &rearm, sizeof rearm, NULL) == EOK) {
+                        MsgUnregisterEvent(&old_event);
+                    } else {
+                        MsgUnregisterEvent(&rearm.event);
+                        rearm.event = old_event;
+                    }
+                }
                 SIGEV_PULSE_INIT(&tev, coid, pol.priority, VSGW_PULSE_TIMER, 0);
                 timer_delete(tid);
                 timer_create(CLOCK_MONOTONIC, &tev, &tid);

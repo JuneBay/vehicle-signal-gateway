@@ -1,4 +1,3 @@
-<!-- DRAFT 2026-11-19. Built and run on QNX 8.0 (QEMU). -->
 # Vehicle Signal Gateway for QNX 8.0
 
 A mixed-criticality signal gateway for a software-defined vehicle, running on QNX 8.0.
@@ -8,8 +7,9 @@ Each subscriber checks its own signals against a deadline and counts the misses,
 gateway's configuration can be checked while the CPU is loaded and the infotainment domain
 floods the bus.
 
-The gateway's own configuration can be switched live between **per-class priorities** and
-**one flat priority for everything**. That lets a developer see, on one screen, how the
+The gateway's own configuration can be switched live between **per-class priorities** (safety
+frames in a batch are handed out first) and **one flat priority for everything** (frames are
+handled in arrival order). That lets a developer see, on one screen, how the
 gateway's priority settings affect its own signal delivery.
 
 > Category: **Automotive & Mobility** · Target: **QNX SDP 8.0 on QEMU (x86_64)** · Host: Windows or Linux
@@ -74,13 +74,14 @@ Each one does a specific job:
 2. **Pulses wake subscribers without blocking the gateway.** A subscriber builds a pulse event
    at its own class priority and registers it with `MsgRegisterEvent()`. The gateway keeps
    only the registered event and fires it with `MsgDeliverEvent()` when samples are queued.
-   The gateway never waits on a slow subscriber, and it can deliver only the event the
-   subscriber registered.
+   The gateway does not wait for a subscriber to process its data: delivering the pulse does
+   not block, and a read holds the queue lock only while samples are copied. The gateway can
+   deliver only the event the subscriber registered.
 3. **Message passing carries the priority.** A subscriber's `read()` is a QNX message to the
    gateway. The receiving dispatch thread runs at the sender's priority, so the brake
    subscriber's read is served at 60 even while a comfort read is in progress. The queues are
-   protected by a priority-inheriting mutex, so a low-priority holder is raised instead of
-   blocking the brake path.
+   protected by a priority-inheriting mutex, so a low-priority holder is raised to the waiting
+   thread's priority until it releases the lock.
 4. **Process lifetime comes for free.** When a subscriber process ends, for any reason, QNX
    closes its connection and the gateway's `io_close_ocb()` drops it from the table. The demo's
    "Kill infotainment" button shows this.
@@ -99,7 +100,7 @@ Each one does a specific job:
 | Criticality-ordered fan-out: in priority mode, SAFETY frames in a batch go out before CONTROL and COMFORT | gateway `ingest_thread()` |
 | `ClockCycles()` and `SYSPAGE_ENTRY(qtime)->cycles_per_sec` for ingest-to-handling time | gateway `ingest_thread()`, subscriber `cycles_to_us()` |
 | Private channel, side-channel connection, `MsgReceivePulse()` and a pulse-driven POSIX timer | subscriber `main()` |
-| `posix_spawn()` of the load generator at a chosen priority | gateway `load_start()` |
+| `posix_spawn()` of the load generator; its threads set the priority passed with `-p` | gateway `load_start()` |
 | QNX 8.0 image built with `mkqnximage`, programs built with `qcc` | [`target/Makefile`](target/Makefile), [`scripts/demo_up.sh`](scripts/demo_up.sh) |
 
 ## Priority layout
@@ -117,8 +118,8 @@ Each one does a specific job:
 
 In flat mode the gateway ingest thread, the subscribers and the load all run at 20 (round robin).
 
-The first version ran the load at 30. That starved io-sock, so frames stopped arriving, and the
-command to stop the load could not get in either. A receive path is only as fast as the
+The first version ran the load at 30. That starved io-sock and the target stopped responding
+over the network, which is also how the command to stop the load arrives. A receive path is only as fast as the
 network stack below it: any background work has to stay under io-sock, and anything that must
 stay reachable has to sit above the background work. The load generator also stops itself
 after 300 seconds (`vsgw-load -d`), so a lost command can't leave the target stuck.
@@ -163,7 +164,7 @@ boots the same image with QEMU user-mode networking and port forwards instead:
 ```sh
 mkdir -p ~/vsgw-vm && cd ~/vsgw-vm
 mkqnximage --type=qemu --arch=x86_64 --cpu=2 --ram=1G     --ssh-ident=$HOME/.ssh/id_ed25519.pub --hostname=vsgw --noprompt
-path/to/vsgw/target/qemu/run_qemu.sh ~/vsgw-vm &     # serial console log: output/serial.log
+path/to/vsgw/target/qemu/run_qemu.sh ~/vsgw-vm &    # serial console log: output/serial.log
 ssh -p 2222 root@127.0.0.1 uname -a                   # QNX vsgw 8.0.0 ... x86_64
 ```
 
@@ -183,6 +184,20 @@ ssh -p 2222 root@127.0.0.1 cat /dev/vsgw/stats    # the same with counters and l
 ```
 
 On the target, `./run_demo.sh -f` starts in flat-priority mode instead.
+
+What the running programs look like on the QNX 8.0 target (per-class mode, load off; process
+IDs and build date will differ):
+
+```text
+# uname -a
+QNX vsgw 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
+# pidin | grep -e STATE -e vsgw
+     pid tid name                             prio STATE           Blocked
+  ...                                                              (seven vsgw-gateway threads)
+  811032   1 data/vsgw/vsgw-sub                60f RECEIVE         1
+  811033   1 data/vsgw/vsgw-sub                40f RECEIVE         1
+  811035   1 data/vsgw/vsgw-sub                12f RECEIVE         1
+```
 
 ### 3. Start the host console
 
@@ -239,7 +254,7 @@ of any other operating system.
 2. **Under load, low-priority work waits, including QNX's own ssh server** (default priority
    10). Run terminal commands on the target before starting the load, or after it stops.
 3. **A killed subscriber is dropped only once its process can be torn down.** With the load
-   running, the infotainment process (priority 12) gets no CPU, and "Kill infotainment"
+   running, the infotainment process (priority 12) sits below the load, and "Kill infotainment"
    completes when the load stops.
 
 ## What's not in this repository
