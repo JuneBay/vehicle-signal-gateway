@@ -163,7 +163,8 @@ boots the same image with QEMU user-mode networking and port forwards instead:
 
 ```sh
 mkdir -p ~/vsgw-vm && cd ~/vsgw-vm
-mkqnximage --type=qemu --arch=x86_64 --cpu=2 --ram=1G     --ssh-ident=$HOME/.ssh/id_ed25519.pub --hostname=vsgw --noprompt
+mkqnximage --type=qemu --arch=x86_64 --cpu=2 --ram=1G \
+    --ssh-ident=$HOME/.ssh/id_ed25519.pub --hostname=vsgw --noprompt
 path/to/vsgw/target/qemu/run_qemu.sh ~/vsgw-vm &    # serial console log: output/serial.log
 ssh -p 2222 root@127.0.0.1 uname -a                   # QNX vsgw 8.0.0 ... x86_64
 ```

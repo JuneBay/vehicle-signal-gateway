@@ -275,33 +275,40 @@ static void *ingest_thread(void *arg)
 /* ------------------------------------------------------------------ */
 /* Load generator control                                              */
 /* ------------------------------------------------------------------ */
-/* Caller holds g_load_lock. Waits for the child so no zombie is left; the
- * load threads stop on SIGTERM, and SIGKILL follows if they have not
- * stopped within about two seconds. */
-static void load_stop_locked(void)
+/* Ends a load generator child and waits for it so no zombie is left. Called
+ * without g_load_lock held, so telemetry and status reads are not held up
+ * while it waits. The load threads stop on SIGTERM; SIGKILL follows if they
+ * have not stopped within about two seconds. */
+static void end_child(pid_t pid)
 {
-    if (g_load_pid > 0) {
-        kill(g_load_pid, SIGTERM);
-        int waited = 0;
-        while (waitpid(g_load_pid, NULL, WNOHANG) == 0) {
-            if (++waited > 40) {
-                kill(g_load_pid, SIGKILL);
-                waitpid(g_load_pid, NULL, 0);
-                break;
-            }
-            struct timespec d = { 0, 50 * 1000 * 1000 };
-            nanosleep(&d, NULL);
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    for (int waited = 0; waitpid(pid, NULL, WNOHANG) == 0; ++waited) {
+        if (waited >= 40) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+            break;
         }
-        g_load_pid = -1;
+        struct timespec d = { 0, 50 * 1000 * 1000 };
+        nanosleep(&d, NULL);
     }
+}
+
+/* Takes the running child out of the shared state (so load_reap() leaves
+ * it alone) and returns its pid. */
+static pid_t load_detach(void)
+{
+    pthread_mutex_lock(&g_load_lock);
+    pid_t pid = g_load_pid;
+    g_load_pid = -1;
     snprintf(g_load_desc, sizeof g_load_desc, "off");
+    pthread_mutex_unlock(&g_load_lock);
+    return pid;
 }
 
 static void load_stop(void)
 {
-    pthread_mutex_lock(&g_load_lock);
-    load_stop_locked();
-    pthread_mutex_unlock(&g_load_lock);
+    end_child(load_detach());
 }
 
 /* The load generator stops itself after LOAD_MAX_SECONDS. Collect it and
@@ -323,8 +330,7 @@ static void load_reap(void)
  * priority. The load generator exits by itself after LOAD_MAX_SECONDS. */
 static void load_start(int threads, const char *kind)
 {
-    pthread_mutex_lock(&g_load_lock);
-    load_stop_locked();
+    end_child(load_detach());
     int prio = g_mode == VSGW_MODE_FLAT ? VSGW_FLAT_PRIORITY : LOAD_PRIORITY;
     char path[300], t[16], p[16];
     snprintf(path, sizeof path, "%s/vsgw-load", g_self_dir);
@@ -333,11 +339,8 @@ static void load_start(int threads, const char *kind)
     char *argv[] = { path, "-t", t, "-p", p, "-k", (char *)kind, "-d", LOAD_MAX_SECONDS, NULL };
     pid_t pid;
     int rc = posix_spawn(&pid, path, NULL, NULL, argv, environ);
-    if (rc != 0) {
-        pthread_mutex_unlock(&g_load_lock);
-        logf_("spawn %s: %s", path, strerror(rc));
-        return;
-    }
+    if (rc != 0) { logf_("spawn %s: %s", path, strerror(rc)); return; }
+    pthread_mutex_lock(&g_load_lock);
     g_load_pid = pid;
     snprintf(g_load_desc, sizeof g_load_desc, "%s x%d @%d", kind, threads, prio);
     pthread_mutex_unlock(&g_load_lock);

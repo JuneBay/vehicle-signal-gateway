@@ -177,6 +177,8 @@ int main(int argc, char **argv)
                         MsgUnregisterEvent(&rearm.event);
                         rearm.event = old_event;
                     }
+                } else {
+                    rearm.event = old_event;   /* registration failed: keep the one in use */
                 }
                 SIGEV_PULSE_INIT(&tev, coid, pol.priority, VSGW_PULSE_TIMER, 0);
                 timer_delete(tid);
