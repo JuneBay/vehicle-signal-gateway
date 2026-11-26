@@ -108,7 +108,7 @@ static int                g_host_known;
 /* load generator child */
 /* g_load_lock guards g_load_pid and g_load_desc: the control thread starts
  * and stops the load, the telemetry thread reaps it when it exits by itself. */
-static pthread_mutex_t g_load_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_load_lock;   /* priority-inheriting, set up in main() */
 static pid_t g_load_pid = -1;
 static char  g_load_desc[64] = "off";
 static char  g_self_dir[256] = ".";
@@ -746,6 +746,7 @@ int main(int argc, char **argv)
     pthread_mutexattr_init(&ma);
     pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
     pthread_mutex_init(&g_lock, &ma);
+    pthread_mutex_init(&g_load_lock, &ma);
 
     dispatch_t *dpp = dispatch_create();
     if (dpp == NULL) { logf_("dispatch_create: %s", strerror(errno)); return 1; }

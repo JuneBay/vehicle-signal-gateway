@@ -107,7 +107,7 @@ int main(int argc, char **argv)
     sub.in.class_mask = 1u << cls;
     strncpy(sub.in.name, name, VSGW_NAME_MAX - 1);
     if (arm_event(fd, coid, 10, &sub.in.event) == -1) return 1;
-    /* sub is a union: the reply overwrites the event, so keep a copy to
+    /* Keep a copy of the first event (sub is a union with the reply) to
      * unregister once the re-armed event is in place. */
     struct sigevent first_event = sub.in.event;
     int rc = devctl(fd, DCMD_VSGW_SUBSCRIBE, &sub, sizeof sub, NULL);
